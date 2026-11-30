@@ -1,0 +1,496 @@
+{
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "Pi command hooks v1",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+        "$schema": {
+            "type": "string"
+        },
+        "version": {
+            "const": 1,
+            "default": 1
+        },
+        "description": {
+            "type": "string"
+        },
+        "disableAllHooks": {
+            "type": "boolean",
+            "default": false
+        },
+        "projectEnv": {
+            "type": "array",
+            "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "description": "Global file only."
+        },
+        "hooks": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "SessionStart": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/$defs/SessionStart"
+                    }
+                },
+                "SessionEnd": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/$defs/SessionEnd"
+                    }
+                },
+                "UserPromptSubmit": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/$defs/UserPromptSubmit"
+                    }
+                },
+                "PreToolUse": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/$defs/PreToolUse"
+                    }
+                },
+                "PostToolUse": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/$defs/PostToolUse"
+                    }
+                },
+                "PostToolUseFailure": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/$defs/PostToolUseFailure"
+                    }
+                },
+                "Stop": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/$defs/Stop"
+                    }
+                },
+                "PreCompact": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/$defs/PreCompact"
+                    }
+                },
+                "PostCompact": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/$defs/PostCompact"
+                    }
+                }
+            }
+        }
+    },
+    "anyOf": [
+        {
+            "required": ["hooks"],
+            "type": "object",
+            "properties": {
+                "hooks": true
+            }
+        },
+        {
+            "properties": {
+                "disableAllHooks": {
+                    "const": true
+                }
+            },
+            "required": ["disableAllHooks"],
+            "type": "object"
+        }
+    ],
+    "$defs": {
+        "command": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "type": {
+                    "const": "command"
+                },
+                "command": {
+                    "type": "string",
+                    "pattern": "\\S",
+                    "minLength": 1
+                },
+                "args": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "timeout": {
+                    "type": "number",
+                    "minimum": 0.001,
+                    "maximum": 600
+                },
+                "onFailure": {
+                    "enum": ["continue", "block"],
+                    "default": "continue"
+                },
+                "if": {
+                    "type": "string",
+                    "pattern": "^\\w[\\w-]*(?:\\([^()\\n]+\\))?$"
+                },
+                "shell": {
+                    "const": "bash"
+                },
+                "statusMessage": {
+                    "type": "string"
+                },
+                "commandWindows": {
+                    "type": "string"
+                },
+                "additionalContextLimit": {
+                    "type": "integer",
+                    "minimum": 1
+                },
+                "async": {
+                    "const": false
+                },
+                "asyncRewake": {
+                    "const": false
+                },
+                "once": {
+                    "const": false
+                }
+            },
+            "required": ["type", "command"]
+        },
+        "SessionStart": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "matcher": {
+                    "type": "string"
+                },
+                "compatibility": {
+                    "enum": ["claude", "codex"],
+                    "default": "claude"
+                },
+                "hooks": {
+                    "type": "array",
+                    "items": {
+                        "allOf": [
+                            {
+                                "$ref": "#/$defs/command"
+                            },
+                            {
+                                "properties": {
+                                    "onFailure": {
+                                        "const": "continue"
+                                    },
+                                    "if": false
+                                },
+                                "type": "object"
+                            }
+                        ]
+                    },
+                    "minItems": 1
+                }
+            },
+            "required": ["hooks"]
+        },
+        "SessionEnd": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "matcher": {
+                    "type": "string"
+                },
+                "compatibility": {
+                    "enum": ["claude", "codex"],
+                    "default": "claude"
+                },
+                "hooks": {
+                    "type": "array",
+                    "items": {
+                        "allOf": [
+                            {
+                                "$ref": "#/$defs/command"
+                            },
+                            {
+                                "properties": {
+                                    "onFailure": {
+                                        "const": "continue"
+                                    },
+                                    "if": false
+                                },
+                                "type": "object"
+                            }
+                        ]
+                    },
+                    "minItems": 1
+                }
+            },
+            "required": ["hooks"]
+        },
+        "UserPromptSubmit": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "matcher": {
+                    "type": "string"
+                },
+                "compatibility": {
+                    "enum": ["claude", "codex"],
+                    "default": "claude"
+                },
+                "hooks": {
+                    "type": "array",
+                    "items": {
+                        "allOf": [
+                            {
+                                "$ref": "#/$defs/command"
+                            },
+                            {
+                                "properties": {
+                                    "if": false
+                                },
+                                "type": "object"
+                            }
+                        ]
+                    },
+                    "minItems": 1
+                }
+            },
+            "required": ["hooks"]
+        },
+        "PreToolUse": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "matcher": {
+                    "type": "string"
+                },
+                "compatibility": {
+                    "enum": ["claude", "codex"],
+                    "default": "claude"
+                },
+                "hooks": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/$defs/command"
+                    },
+                    "minItems": 1
+                }
+            },
+            "required": ["hooks"],
+            "if": {
+                "properties": {
+                    "compatibility": {
+                        "const": "codex"
+                    }
+                },
+                "required": ["compatibility"],
+                "type": "object"
+            },
+            "then": {
+                "properties": {
+                    "hooks": {
+                        "items": {
+                            "properties": {
+                                "if": false
+                            },
+                            "type": "object"
+                        },
+                        "type": "array"
+                    }
+                },
+                "type": "object"
+            }
+        },
+        "PostToolUse": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "matcher": {
+                    "type": "string"
+                },
+                "compatibility": {
+                    "enum": ["claude", "codex"],
+                    "default": "claude"
+                },
+                "hooks": {
+                    "type": "array",
+                    "items": {
+                        "allOf": [
+                            {
+                                "$ref": "#/$defs/command"
+                            },
+                            {
+                                "properties": {
+                                    "onFailure": {
+                                        "const": "continue"
+                                    }
+                                },
+                                "type": "object"
+                            }
+                        ]
+                    },
+                    "minItems": 1
+                }
+            },
+            "required": ["hooks"],
+            "if": {
+                "properties": {
+                    "compatibility": {
+                        "const": "codex"
+                    }
+                },
+                "required": ["compatibility"],
+                "type": "object"
+            },
+            "then": {
+                "properties": {
+                    "hooks": {
+                        "items": {
+                            "properties": {
+                                "if": false
+                            },
+                            "type": "object"
+                        },
+                        "type": "array"
+                    }
+                },
+                "type": "object"
+            }
+        },
+        "PostToolUseFailure": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "matcher": {
+                    "type": "string"
+                },
+                "compatibility": {
+                    "const": "claude"
+                },
+                "hooks": {
+                    "type": "array",
+                    "items": {
+                        "allOf": [
+                            {
+                                "$ref": "#/$defs/command"
+                            },
+                            {
+                                "properties": {
+                                    "onFailure": {
+                                        "const": "continue"
+                                    }
+                                },
+                                "type": "object"
+                            }
+                        ]
+                    },
+                    "minItems": 1
+                }
+            },
+            "required": ["hooks"]
+        },
+        "Stop": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "matcher": {
+                    "type": "string"
+                },
+                "compatibility": {
+                    "enum": ["claude", "codex"],
+                    "default": "claude"
+                },
+                "hooks": {
+                    "type": "array",
+                    "items": {
+                        "allOf": [
+                            {
+                                "$ref": "#/$defs/command"
+                            },
+                            {
+                                "properties": {
+                                    "onFailure": {
+                                        "const": "continue"
+                                    },
+                                    "if": false
+                                },
+                                "type": "object"
+                            }
+                        ]
+                    },
+                    "minItems": 1
+                }
+            },
+            "required": ["hooks"]
+        },
+        "PreCompact": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "matcher": {
+                    "type": "string"
+                },
+                "compatibility": {
+                    "enum": ["claude", "codex"],
+                    "default": "claude"
+                },
+                "hooks": {
+                    "type": "array",
+                    "items": {
+                        "allOf": [
+                            {
+                                "$ref": "#/$defs/command"
+                            },
+                            {
+                                "properties": {
+                                    "if": false
+                                },
+                                "type": "object"
+                            }
+                        ]
+                    },
+                    "minItems": 1
+                }
+            },
+            "required": ["hooks"]
+        },
+        "PostCompact": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "matcher": {
+                    "type": "string"
+                },
+                "compatibility": {
+                    "enum": ["claude", "codex"],
+                    "default": "claude"
+                },
+                "hooks": {
+                    "type": "array",
+                    "items": {
+                        "allOf": [
+                            {
+                                "$ref": "#/$defs/command"
+                            },
+                            {
+                                "properties": {
+                                    "onFailure": {
+                                        "const": "continue"
+                                    },
+                                    "if": false
+                                },
+                                "type": "object"
+                            }
+                        ]
+                    },
+                    "minItems": 1
+                }
+            },
+            "required": ["hooks"]
+        }
+    }
+}

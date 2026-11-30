@@ -1,0 +1,21 @@
+{
+    "$schema": "../hooks.schema.json",
+    "version": 1,
+    "hooks": {
+        "PreToolUse": [
+            {
+                "compatibility": "claude",
+                "matcher": "^(Bash|bash)$",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "/bin/true",
+                        "args": [],
+                        "timeout": 2,
+                        "onFailure": "block"
+                    }
+                ]
+            }
+        ]
+    }
+}

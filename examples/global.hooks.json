@@ -1,0 +1,20 @@
+{
+    "$schema": "../hooks.schema.json",
+    "version": 1,
+    "projectEnv": [],
+    "hooks": {
+        "SessionStart": [
+            {
+                "compatibility": "codex",
+                "matcher": "^startup$",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "printf '%s\\n' 'Follow the project instructions.'",
+                        "timeout": 2
+                    }
+                ]
+            }
+        ]
+    }
+}

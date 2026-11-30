@@ -1,0 +1,330 @@
+import { homedir } from "node:os";
+import { resolve } from "node:path";
+
+import { isObject } from "./config.js";
+
+// Tool aliases, Claude file fields and exit-code conventions adapted from @cheetahbyte/pi-hooks.
+const aliases = new Map([
+    ["bash", "Bash"],
+    ["read", "Read"],
+    ["write", "Write"],
+    ["edit", "Edit"],
+    ["grep", "Grep"],
+    ["find", "Glob"],
+    ["ls", "LS"],
+]);
+const fileTools = new Set(["read", "write", "edit"]);
+
+export function toolPayload(mode, name, args, cwd) {
+    const alias = aliases.get(name) ?? name;
+    const subjects = [...new Set([name, alias])];
+    const tool = mode === "claude" || name === "bash" ? alias : name;
+    const input = { ...args };
+    if (mode === "claude" && fileTools.has(name) && typeof args.path === "string") {
+        input.file_path = resolve(cwd, args.path.replace(/^~(?=\/|$)/, homedir()));
+        if (name === "edit" && isObject(args.edits?.[0])) {
+            input.old_string = args.edits[0].oldText;
+            input.new_string = args.edits[0].newText;
+        }
+    }
+    return { tool, input, subjects };
+}
+
+export function matchesIf(rule, subjects, input, cwd) {
+    if (!rule) {
+        return true;
+    }
+    const [, tool, pattern] = /^([^()]+)(?:\((.+)\))?$/.exec(rule);
+    if (!subjects.includes(tool)) {
+        return false;
+    }
+    if (pattern === undefined) {
+        return true;
+    }
+    if (typeof input.command === "string") {
+        // Shell syntax beyond simple commands and separators is ambiguous. Run the hook.
+        if (/[^\w \t\n./:=+,@%&;|-]/.test(input.command)) {
+            return true;
+        }
+        const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*");
+        const match = new RegExp(`^${escaped}$`);
+        return input.command
+            .split(/&&|\|\||[;|\n]/)
+            .some((part) => match.test(part.trim().replace(/^(\w+=\S+\s+)+/, "")));
+    }
+    if (typeof input.file_path === "string") {
+        // Test both absolute and project-relative paths with the host's glob semantics.
+        return globPath(input.file_path, cwd, pattern);
+    }
+    return true;
+}
+
+function globPath(path, cwd, pattern) {
+    const relative = path.startsWith(`${cwd}/`) ? path.slice(cwd.length + 1) : path;
+    const subject = !pattern.includes("/")
+        ? path.split("/").at(-1)
+        : pattern.startsWith("/")
+          ? path
+          : relative;
+    const escaped = pattern
+        .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
+        .replace(/\*\*\//g, "\x01")
+        .replace(/\*\*/g, "\x02")
+        .replaceAll("*", "[^/]*")
+        .replaceAll("\x01", "(?:.*/)?")
+        .replaceAll("\x02", ".*");
+    return new RegExp(`^${escaped}$`).test(subject);
+}
+
+const text = (value) => typeof value === "string" && value.length > 0 && !value.includes("\0");
+const positive = (value) => Number.isSafeInteger(value) && value > 0;
+const hasOnly = (value, keys) => Object.keys(value).every((key) => keys.includes(key));
+
+export function replacement(name, mode, updated) {
+    const input = { ...updated };
+    if (mode === "claude" && fileTools.has(name) && Object.hasOwn(input, "file_path")) {
+        // Claude's spelling takes precedence when a script echoes Pi's original path too.
+        input.path = input.file_path;
+        delete input.file_path;
+    }
+    if (
+        name === "edit" &&
+        mode === "claude" &&
+        (Object.hasOwn(input, "old_string") || Object.hasOwn(input, "new_string"))
+    ) {
+        if (!text(input.old_string) || typeof input.new_string !== "string") {
+            return;
+        }
+        const edit = { oldText: input.old_string, newText: input.new_string };
+        input.edits = Array.isArray(input.edits) ? [edit, ...input.edits.slice(1)] : [edit];
+        delete input.old_string;
+        delete input.new_string;
+    }
+    switch (name) {
+        case "bash":
+            if (
+                text(input.command) &&
+                hasOnly(input, ["command", "timeout"]) &&
+                (input.timeout === undefined || positive(input.timeout))
+            ) {
+                return input;
+            }
+            break;
+        case "read":
+            if (
+                text(input.path) &&
+                hasOnly(input, ["path", "offset", "limit"]) &&
+                (input.offset === undefined || positive(input.offset)) &&
+                (input.limit === undefined || positive(input.limit))
+            ) {
+                return input;
+            }
+            break;
+        case "write":
+            if (
+                text(input.path) &&
+                typeof input.content === "string" &&
+                hasOnly(input, ["path", "content"])
+            ) {
+                return input;
+            }
+            break;
+        case "edit":
+            if (
+                text(input.path) &&
+                hasOnly(input, ["path", "edits"]) &&
+                Array.isArray(input.edits) &&
+                input.edits.length &&
+                input.edits.every(
+                    (edit) =>
+                        isObject(edit) &&
+                        hasOnly(edit, ["oldText", "newText"]) &&
+                        text(edit.oldText) &&
+                        typeof edit.newText === "string",
+                )
+            ) {
+                return input;
+            }
+    }
+}
+
+const decisionEvents = new Set([
+    "PreToolUse",
+    "UserPromptSubmit",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "PreCompact",
+    "Stop",
+]);
+const contextEvents = new Set([
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "Stop",
+]);
+const plainText = new Set(["SessionStart", "UserPromptSubmit"]);
+const informational = new Set(["SessionEnd", "PostCompact"]);
+const common = [
+    "continue",
+    "stopReason",
+    "systemMessage",
+    "suppressOutput",
+    "decision",
+    "reason",
+    "hookSpecificOutput",
+];
+const specificFields = [
+    "hookEventName",
+    "additionalContext",
+    "permissionDecision",
+    "permissionDecisionReason",
+    "updatedInput",
+];
+const bad = (error) => ({ error: `invalid response: ${error}` });
+
+export function interpret(event, mode, result, onFailure) {
+    if (result.kind !== "exit") {
+        return { error: result.kind };
+    }
+    const { code, stdout, stderr } = result;
+    if (code === 2 && decisionEvents.has(event)) {
+        const structured =
+            mode === "claude" && stdout.startsWith("{")
+                ? interpret(event, mode, { ...result, code: 0 })
+                : {};
+        return {
+            block: structured.block || stderr || "Hook rejected the action (exit 2)",
+            ...(structured.stop ? { stop: structured.stop } : {}),
+        };
+    }
+    if (code !== 0) {
+        if (
+            mode === "claude" &&
+            code !== 2 &&
+            onFailure !== "block" &&
+            stdout.startsWith("{") &&
+            stdout.endsWith("}")
+        ) {
+            const structured = interpret(event, mode, { ...result, code: 0 });
+            if (!structured.error) {
+                return structured;
+            }
+        }
+        return { error: `command failed (exit ${code})` };
+    }
+    if (!stdout) {
+        return {};
+    }
+    const objectOutput = stdout.startsWith("{") && (mode === "codex" || stdout.endsWith("}"));
+    if (!objectOutput && !(mode === "codex" && stdout.startsWith("["))) {
+        if (plainText.has(event)) {
+            return { context: stdout };
+        }
+        if (event === "PreCompact" && mode === "claude") {
+            return bad("Pi cannot apply hook-provided compaction instructions");
+        }
+        return event === "Stop" ? bad("Stop requires a JSON object") : {};
+    }
+
+    let output;
+    try {
+        output = JSON.parse(stdout);
+    } catch {
+        return bad("expected valid JSON");
+    }
+    if (!isObject(output) || !hasOnly(output, common)) {
+        return bad("expected an object with supported output fields");
+    }
+    if (
+        ["reason", "stopReason", "systemMessage"].some(
+            (field) => output[field] !== undefined && typeof output[field] !== "string",
+        ) ||
+        ["continue", "suppressOutput"].some(
+            (field) => output[field] !== undefined && typeof output[field] !== "boolean",
+        )
+    ) {
+        return bad("incorrect type for a common output field");
+    }
+    const specific = output.hookSpecificOutput ?? {};
+    if (
+        (output.hookSpecificOutput !== undefined && !isObject(output.hookSpecificOutput)) ||
+        !hasOnly(specific, specificFields) ||
+        (specific.hookEventName !== undefined && specific.hookEventName !== event) ||
+        ["additionalContext", "permissionDecisionReason"].some(
+            (field) => specific[field] !== undefined && typeof specific[field] !== "string",
+        )
+    ) {
+        return bad("incorrect hookSpecificOutput fields or event");
+    }
+    const permission = specific.permissionDecision;
+    if (event === "PreToolUse" && mode === "claude" && permission === "defer") {
+        return bad("Pi cannot defer and resume a pending tool call");
+    }
+    const legacy = output.decision;
+    const allowedPermissions = mode === "claude" ? ["allow", "deny", "ask"] : ["allow", "deny"];
+    if (
+        (permission !== undefined &&
+            (event !== "PreToolUse" || !allowedPermissions.includes(permission))) ||
+        (legacy !== undefined &&
+            (!decisionEvents.has(event) ||
+                !(
+                    event === "PreToolUse" && mode === "claude" ? ["approve", "block"] : ["block"]
+                ).includes(legacy)))
+    ) {
+        return bad("decision unsupported for this event or compatibility mode");
+    }
+    if (
+        legacy &&
+        permission &&
+        !(
+            (legacy === "block" && permission === "deny") ||
+            (legacy === "approve" && permission === "allow")
+        )
+    ) {
+        return bad("conflicting decisions");
+    }
+    if (
+        specific.updatedInput !== undefined &&
+        (!isObject(specific.updatedInput) ||
+            event !== "PreToolUse" ||
+            (mode === "codex" && permission !== "allow"))
+    ) {
+        return bad("unsupported updatedInput");
+    }
+    if (specific.additionalContext !== undefined && !contextEvents.has(event)) {
+        return bad("additionalContext unsupported for this event");
+    }
+    if (
+        mode === "codex" &&
+        event === "PreToolUse" &&
+        [output.continue, output.stopReason, output.suppressOutput].some(
+            (value) => value !== undefined,
+        )
+    ) {
+        return bad("continue, stopReason and suppressOutput are unsupported for Codex PreToolUse");
+    }
+    if (mode === "claude" && event === "PreCompact" && output.continue === false) {
+        return bad("Claude PreCompact uses decision: block or exit 2");
+    }
+    if (output.continue === false && !decisionEvents.has(event) && !informational.has(event)) {
+        return bad("Pi cannot stop at this event");
+    }
+    const reason = specific.permissionDecisionReason || output.reason;
+    const block =
+        permission === "deny" || legacy === "block"
+            ? reason || "Hook rejected the action"
+            : undefined;
+    return {
+        block,
+        stop:
+            output.continue === false && !informational.has(event)
+                ? output.stopReason || "Hook requested a stop"
+                : undefined,
+        ask: permission === "ask" ? reason || "A hook requests confirmation" : undefined,
+        context: specific.additionalContext,
+        updatedInput: specific.updatedInput,
+        notice: output.systemMessage,
+    };
+}

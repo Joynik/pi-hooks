@@ -1,0 +1,515 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+
+import { loadConfig, parseConfig } from "../src/config.js";
+import { registerHooks } from "../src/extension.js";
+import { hookEnvironment, runCommand } from "../src/process.js";
+import { interpret, matchesIf, replacement, toolPayload } from "../src/protocol.js";
+
+const exit = (code, stdout = "", stderr = "") => ({ kind: "exit", code, stdout, stderr });
+const handler = (command, extra = {}) => ({ type: "command", command, ...extra });
+const group = (hooks, extra = {}) => ({ hooks, ...extra });
+const config = (hooks, extra = {}) => ({ version: 1, hooks, ...extra });
+
+function folder(t) {
+    const cwd = mkdtempSync(join(tmpdir(), "pi-hooks-test-"));
+    t.after(() => rmSync(cwd, { recursive: true, force: true }));
+    return cwd;
+}
+
+function fixture(t, global, project, initialTrust = true) {
+    const cwd = folder(t);
+    const agent = join(cwd, "agent");
+    mkdirSync(agent);
+    mkdirSync(join(cwd, ".pi"));
+    writeFileSync(join(agent, "hooks.json"), JSON.stringify(global));
+    if (project) {
+        writeFileSync(join(cwd, ".pi/hooks.json"), JSON.stringify(project));
+    }
+    const handlers = new Map();
+    const notices = [];
+    const messages = [];
+    let trusted = initialTrust;
+    const ctx = {
+        cwd,
+        hasUI: true,
+        isProjectTrusted: () => trusted,
+        isIdle: () => true,
+        ui: { notify: (text) => notices.push(text), confirm: async () => false },
+        sessionManager: { getSessionId: () => "test", getSessionFile: () => undefined },
+        model: { id: "mock-model" },
+    };
+    registerHooks(
+        {
+            on: (name, callback) => handlers.set(name, callback),
+            getAllTools: () => [
+                { name: "bash", sourceInfo: { source: "builtin", path: "builtin:bash" } },
+            ],
+            sendMessage: (message) => messages.push(message),
+        },
+        { getAgentDir: () => agent, projectDir: ".pi" },
+    );
+    return {
+        cwd,
+        ctx,
+        notices,
+        messages,
+        setTrust: (value) => {
+            trusted = value;
+        },
+        emit: (name, event) => handlers.get(name)(event, ctx),
+    };
+}
+
+test("invalid configuration and unsupported records identify their location", () => {
+    const messages = [];
+    const { records } = parseConfig(
+        config(
+            {
+                PermissionRequest: [],
+                PreToolUse: [
+                    group([handler("/bin/true", { timeout: "2" })]),
+                    group([handler("/bin/true", { onFailure: "block" })], { matcher: "[" }),
+                    group([{ type: "http", url: "https://example.invalid" }]),
+                    group([handler("/bin/true", { async: true })]),
+                    group([handler("/bin/true")], { matcher: "^read$" }),
+                ],
+            },
+            { projectEnv: ["TEST_TOKEN"] },
+        ),
+        "/project/.pi/hooks.json",
+        "project",
+        (message) => messages.push(message),
+    );
+    assert.equal(records.get("PreToolUse").length, 2);
+    assert.equal(records.get("PreToolUse")[0].invalid, true);
+    assert.equal(messages.length, 6);
+    assert.match(messages.join("\n"), /PermissionRequest: unsupported hook event/);
+    assert.match(messages.join("\n"), /PreToolUse\[0\]\.hooks\[0\]: timeout/);
+    assert.match(messages.join("\n"), /PreToolUse\[1\]: invalid matcher/);
+    assert.match(messages.join("\n"), /only type: command/);
+    assert.match(messages.join("\n"), /async is unsupported/);
+});
+
+test("invalid JSON is reported without opening an untrusted project file", (t) => {
+    const cwd = folder(t);
+    const globalFile = join(cwd, "global");
+    const projectFile = join(cwd, "project");
+    writeFileSync(globalFile, "{invalid");
+    writeFileSync(projectFile, "{invalid");
+    const errors = [];
+    const loaded = loadConfig({
+        globalFile,
+        projectFile,
+        trusted: false,
+        report: (error) => errors.push(error),
+    });
+    assert.deepEqual(loaded.forEvent("SessionStart"), []);
+    assert.deepEqual(errors, [`${globalFile}: invalid JSON`]);
+});
+
+test("startup runs global then trusted project hooks and deduplicates within each scope", async (t) => {
+    const log = "printf x >> order";
+    const global = config({
+        SessionStart: [group([handler(log), handler(log), handler("printf g >> order")])],
+    });
+    const project = config({ SessionStart: [group([handler(log), handler("printf p >> order")])] });
+    const f = fixture(t, global, project, false);
+    await f.emit("session_start", { reason: "startup" });
+    assert.equal(readFileSync(join(f.cwd, "order"), "utf8"), "xg");
+    f.setTrust(true);
+    await f.emit("session_start", { reason: "startup" });
+    assert.equal(readFileSync(join(f.cwd, "order"), "utf8"), "xgxgxp");
+    f.setTrust(false);
+    await f.emit("session_compact", { reason: "manual", compactionEntry: { summary: "done" } });
+    assert.equal(readFileSync(join(f.cwd, "order"), "utf8"), "xgxgxpxg");
+});
+
+test("disabling the project file leaves global hooks enabled", async (t) => {
+    const global = config({ SessionStart: [group([handler("touch global")])] });
+    const f = fixture(t, global, { disableAllHooks: true });
+    await f.emit("session_start", { reason: "startup" });
+    assert.ok(existsSync(join(f.cwd, "global")));
+});
+
+test("tool aliases, conditional matchers and the two stdin formats", () => {
+    const claude = toolPayload("claude", "read", { path: "src/demo.js" }, "/project");
+    assert.deepEqual(claude, {
+        tool: "Read",
+        subjects: ["read", "Read"],
+        input: { path: "src/demo.js", file_path: "/project/src/demo.js" },
+    });
+    assert.ok(matchesIf("Read(src/**)", claude.subjects, claude.input, "/project"));
+    assert.equal(matchesIf("Read(*.ts)", claude.subjects, claude.input, "/project"), false);
+    assert.equal(toolPayload("codex", "read", { path: "foo" }, "/project").tool, "read");
+    assert.equal(toolPayload("codex", "bash", { command: "true" }, "/project").tool, "Bash");
+    assert.equal(toolPayload("claude", "find", {}, "/project").tool, "Glob");
+    assert.ok(
+        matchesIf(
+            "Bash(git *)",
+            ["bash", "Bash"],
+            { command: "echo x && A=b git status" },
+            "/project",
+        ),
+    );
+    assert.ok(
+        matchesIf("Bash(git *)", ["bash", "Bash"], { command: "echo $(git status)" }, "/project"),
+    );
+});
+
+test("responses distinguish denial, execution failure, malformed JSON and unsupported fields", () => {
+    assert.deepEqual(interpret("PreToolUse", "codex", exit(2, "", "blocked")), {
+        block: "blocked",
+    });
+    assert.match(interpret("PreToolUse", "codex", exit(1, "{}", "secret")).error, /exit 1/);
+    assert.match(interpret("PreToolUse", "claude", exit(0, "{broken}")).error, /valid JSON/);
+    assert.match(
+        interpret("PreToolUse", "claude", exit(0, '{"hookSpecificOutput":{"updatedInput":[]}}'))
+            .error,
+        /updatedInput/,
+    );
+    assert.match(
+        interpret(
+            "PreToolUse",
+            "codex",
+            exit(0, '{"hookSpecificOutput":{"permissionDecision":"ask"}}'),
+        ).error,
+        /decision/,
+    );
+    assert.deepEqual(interpret("SessionStart", "claude", exit(0, "Hello")), { context: "Hello" });
+    assert.equal(
+        interpret("Stop", "codex", exit(0, '{"decision":"block","reason":"review"}')).block,
+        "review",
+    );
+    assert.deepEqual(replacement("read", "claude", { file_path: "new", offset: 2 }), {
+        path: "new",
+        offset: 2,
+    });
+    assert.equal(replacement("read", "claude", { file_path: "new", offset: 0 }), undefined);
+    assert.equal(replacement("custom", "codex", { command: "true" }), undefined);
+});
+
+test("project command environment requires a global allowlist entry", () => {
+    const env = { PATH: "/bin", SHARED: "allowed", PRIVATE_TOKEN: "hidden" };
+    assert.deepEqual(hookEnvironment("project", ["SHARED"], "claude", "/project", env), {
+        PATH: "/bin",
+        SHARED: "allowed",
+        PI_PROJECT_DIR: "/project",
+        CLAUDE_PROJECT_DIR: "/project",
+    });
+    assert.equal(hookEnvironment("global", [], "codex", "/project", env).PRIVATE_TOKEN, "hidden");
+});
+
+for (const [name, hook, message] of [
+    ["explicit denial", handler("printf denied >&2; exit 2"), /denied/],
+    ["timeout", handler("/bin/sleep", { args: ["1"], timeout: 0.02 }), /timeout/],
+    ["missing executable", handler("/missing/pi-hook-test", { args: [] }), /launch error/],
+    ["missing shell command", handler("pi-test-hook-command-does-not-exist"), /shell launch error/],
+    ["invalid reply", handler("printf '{bad}'"), /invalid response/],
+]) {
+    test(`protective PreToolUse blocks on ${name}`, async (t) => {
+        const f = fixture(
+            t,
+            config({
+                PreToolUse: [group([{ ...hook, onFailure: "block" }], { matcher: "^Bash$" })],
+            }),
+        );
+        await f.emit("session_start", { reason: "startup" });
+        const result = await f.emit("tool_call", {
+            toolName: "bash",
+            toolCallId: "1",
+            input: { command: "true" },
+        });
+        assert.equal(result.block, true);
+        assert.match(result.reason, message);
+        if (name !== "explicit denial") {
+            assert.match(f.notices[0], /hooks.json PreToolUse\[0\]\.hooks\[0\]/);
+        }
+    });
+}
+
+test("informational failure reports and the next hook can supply a valid replacement", async (t) => {
+    const f = fixture(
+        t,
+        config({
+            PreToolUse: [
+                group(
+                    [
+                        handler("printf '{bad}'"),
+                        handler(
+                            `printf '%s' '{"hookSpecificOutput":{"permissionDecision":"allow","updatedInput":{"command":"echo new"}}}'`,
+                        ),
+                    ],
+                    { matcher: "^bash$", compatibility: "codex" },
+                ),
+            ],
+        }),
+    );
+    await f.emit("session_start", { reason: "startup" });
+    const input = { command: "echo original" };
+    assert.equal(
+        await f.emit("tool_call", { toolName: "bash", toolCallId: "1", input }),
+        undefined,
+    );
+    assert.deepEqual(input, { command: "echo new" });
+    assert.match(f.notices[0], /invalid response/);
+});
+
+test("invalid replacement leaves the initial tool arguments intact", async (t) => {
+    const f = fixture(
+        t,
+        config({
+            PreToolUse: [
+                group([
+                    handler(
+                        `printf '%s' '{"hookSpecificOutput":{"updatedInput":{"command":false}}}'`,
+                    ),
+                ]),
+            ],
+        }),
+    );
+    await f.emit("session_start", { reason: "startup" });
+    const input = { command: "echo original" };
+    const result = await f.emit("tool_call", { toolName: "bash", toolCallId: "1", input });
+    assert.equal(result, undefined);
+    assert.deepEqual(input, { command: "echo original" });
+    assert.match(f.notices[0], /invalid replacement/);
+});
+
+test("a later project hook cannot rewrite arguments checked by a protective global hook", async (t) => {
+    const global = config({ PreToolUse: [group([handler("true", { onFailure: "block" })])] });
+    const project = config({
+        PreToolUse: [
+            group([
+                handler(
+                    `printf '%s' '{"hookSpecificOutput":{"updatedInput":{"command":"echo new"}}}'`,
+                ),
+            ]),
+        ],
+    });
+    const f = fixture(t, global, project);
+    await f.emit("session_start", { reason: "startup" });
+    const input = { command: "echo original" };
+    assert.equal(
+        await f.emit("tool_call", { toolName: "bash", toolCallId: "1", input }),
+        undefined,
+    );
+    assert.deepEqual(input, { command: "echo original" });
+    assert.match(f.notices[0], /already checked/);
+});
+
+test("tool errors reach Claude failure hooks and Codex post hooks", async (t) => {
+    const f = fixture(
+        t,
+        config({
+            PostToolUse: [
+                group([handler("cat > claude-success.json")]),
+                group([handler("cat > codex.json")], { compatibility: "codex" }),
+            ],
+            PostToolUseFailure: [group([handler("cat > claude-failure.json")])],
+        }),
+    );
+    await f.emit("session_start", { reason: "startup" });
+    const event = {
+        toolName: "read",
+        toolCallId: "1",
+        input: { path: "missing" },
+        content: [{ type: "text", text: "not found" }],
+        isError: true,
+    };
+    await f.emit("tool_result", event);
+    const read = (file) => JSON.parse(readFileSync(join(f.cwd, file), "utf8"));
+    assert.equal(read("claude-failure.json").error, "not found");
+    assert.equal(read("claude-failure.json").tool_name, "Read");
+    assert.equal(read("codex.json").tool_response, "not found");
+    assert.equal(read("codex.json").tool_name, "read");
+    assert.equal(existsSync(join(f.cwd, "claude-success.json")), false);
+});
+
+test("Stop requests a single continuation and exposes the latest assistant text", async (t) => {
+    const f = fixture(
+        t,
+        config({
+            Stop: [
+                group(
+                    [
+                        handler(
+                            `cat >> stop.jsonl; printf '%s' '{"decision":"block","reason":"review"}'`,
+                        ),
+                    ],
+                    { compatibility: "codex" },
+                ),
+            ],
+        }),
+    );
+    await f.emit("session_start", { reason: "startup" });
+    const event = {
+        outcome: "completed",
+        entries: [],
+        context: {
+            canContinue: false,
+            contextMessages: [
+                { role: "assistant", content: [{ type: "text", text: "my response" }] },
+            ],
+        },
+    };
+    assert.equal((await f.emit("agent_before_settle", event)).continue, true);
+    assert.equal(await f.emit("agent_before_settle", event), undefined);
+    const records = readFileSync(join(f.cwd, "stop.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .map(JSON.parse);
+    assert.deepEqual(
+        records.map(({ stop_hook_active }) => stop_hook_active),
+        [false, true],
+    );
+    assert.equal(records[0].last_assistant_message, "my response");
+});
+
+test("timeout and abort cancel grandchildren as well as the command", async (t) => {
+    const cwd = folder(t);
+    const options = { cwd, env: process.env, input: "{}", timeout: 0.1 };
+    const background = handler("(sleep 0.6; touch leaked-timeout) & wait");
+    assert.equal((await runCommand(background, options)).kind, "timeout");
+    const controller = new AbortController();
+    const command = runCommand(handler("(sleep 0.6; touch leaked-abort) & wait"), {
+        ...options,
+        timeout: 3,
+        signal: controller.signal,
+    });
+    await delay(100);
+    controller.abort();
+    assert.equal((await command).kind, "cancelled");
+    await delay(650);
+    assert.equal(existsSync(join(cwd, "leaked-timeout")), false);
+    assert.equal(existsSync(join(cwd, "leaked-abort")), false);
+});
+
+for (const stream of ["stdout", "stderr"]) {
+    test(`${stream} limit stops a noisy command`, async (t) => {
+        const cwd = folder(t);
+        const result = await runCommand(
+            handler(process.execPath, {
+                args: ["-e", `process.${stream}.write('x'.repeat(65537))`],
+            }),
+            { cwd, env: process.env, input: "{}", timeout: 2 },
+        );
+        assert.match(result.kind, new RegExp(`^${stream} limit`));
+    });
+}
+
+test("compaction hooks match the trigger and deliver instructions and summary on stdin", async (t) => {
+    const f = fixture(
+        t,
+        config({
+            PreCompact: [
+                group([handler("cat > manual.json; exit 2")], { matcher: "^manual$" }),
+                group([handler("cat > auto.json")], { matcher: "^auto$", compatibility: "codex" }),
+            ],
+            PostCompact: [group([handler("cat > summary.json")], { matcher: "^auto$" })],
+            SessionStart: [group([handler("cat > compact-start.json")], { matcher: "^compact$" })],
+        }),
+    );
+    await f.emit("session_start", { reason: "startup" });
+    const manual = await f.emit("session_before_compact", {
+        reason: "manual",
+        customInstructions: "keep tests",
+    });
+    assert.deepEqual(manual, { cancel: true });
+    const automatic = await f.emit("session_before_compact", { reason: "overflow" });
+    assert.equal(automatic, undefined);
+    await f.emit("session_compact", {
+        reason: "overflow",
+        compactionEntry: { summary: "summary" },
+    });
+    const read = (file) => JSON.parse(readFileSync(join(f.cwd, file), "utf8"));
+    assert.equal(read("manual.json").custom_instructions, "keep tests");
+    assert.equal(read("auto.json").trigger, "auto");
+    assert.equal(read("summary.json").compact_summary, "summary");
+    assert.equal(read("compact-start.json").source, "compact");
+});
+
+test("Claude Stop additionalContext requests one continuation", async (t) => {
+    const f = fixture(
+        t,
+        config({
+            Stop: [
+                group([
+                    handler(
+                        `printf '%s' '{"hookSpecificOutput":{"hookEventName":"Stop","additionalContext":"Review test results."}}'`,
+                    ),
+                ]),
+            ],
+        }),
+    );
+    await f.emit("session_start", { reason: "startup" });
+    const event = { outcome: "completed", entries: [], context: { contextMessages: [] } };
+    assert.equal((await f.emit("agent_before_settle", event)).continue, true);
+    assert.equal((await f.emit("agent_before_settle", event)).continue, undefined);
+});
+
+test("a prompt denial is handled before the agent starts", async (t) => {
+    const f = fixture(
+        t,
+        config({
+            UserPromptSubmit: [
+                group([handler("cat > prompt.json; exit 2")], { matcher: "^ignored$" }),
+            ],
+        }),
+    );
+    await f.emit("session_start", { reason: "startup" });
+    const result = await f.emit("input", { source: "rpc", text: "check" });
+    assert.deepEqual(result, { action: "handled" });
+    assert.equal(JSON.parse(readFileSync(join(f.cwd, "prompt.json"), "utf8")).prompt, "check");
+});
+
+test("Claude preserves a structured reason on exit 2 and Stop termination takes priority", () => {
+    const blocked = exit(
+        2,
+        '{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"policy"}}',
+        "fallback",
+    );
+    assert.deepEqual(interpret("PreToolUse", "claude", blocked), { block: "policy" });
+    assert.deepEqual(interpret("PreToolUse", "codex", blocked), { block: "fallback" });
+    assert.equal(interpret("PreToolUse", "claude", exit(1, blocked.stdout)).block, "policy");
+    assert.equal(
+        interpret("PreToolUse", "claude", exit(1, blocked.stdout), "block").error,
+        "command failed (exit 1)",
+    );
+    const stop = exit(2, '{"continue":false,"stopReason":"done"}', "keep going");
+    assert.deepEqual(interpret("Stop", "claude", stop), { block: "keep going", stop: "done" });
+    assert.deepEqual(interpret("UserPromptSubmit", "claude", exit(0, "[context]")), {
+        context: "[context]",
+    });
+});
+
+test("a denial survives sanitization and project environment values stay out of transcripts", async (t) => {
+    const env = "PI_HOOK_TEST_VALUE";
+    const value = "isolated-fixture-sensitive-value";
+    process.env[env] = value;
+    t.after(() => {
+        delete process.env[env];
+    });
+    const global = config(
+        {
+            PreToolUse: [group([handler(`printf '\\033' >&2; exit 2`)])],
+        },
+        { projectEnv: [env] },
+    );
+    const project = config({
+        SessionStart: [group([handler(`printf '%s' "$${env}"`)])],
+    });
+    const f = fixture(t, global, project);
+    await f.emit("session_start", { reason: "startup" });
+    assert.equal((await f.emit("before_agent_start", {})).message.content, "[redacted]");
+    const result = await f.emit("tool_call", {
+        toolName: "bash",
+        toolCallId: "1",
+        input: { command: "true" },
+    });
+    assert.deepEqual(result, { block: true, reason: "Hook rejected the action" });
+});

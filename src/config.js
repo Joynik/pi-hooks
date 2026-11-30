@@ -1,0 +1,255 @@
+import { readFileSync } from "node:fs";
+
+export const events = [
+    "SessionStart",
+    "SessionEnd",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "Stop",
+    "PreCompact",
+    "PostCompact",
+];
+
+export const toolEvents = new Set(["PreToolUse", "PostToolUse", "PostToolUseFailure"]);
+export const blockingEvents = new Set(["UserPromptSubmit", "PreToolUse", "PreCompact"]);
+export const unfilteredEvents = new Set(["UserPromptSubmit", "Stop"]);
+export const isObject = (value) =>
+    value !== null && typeof value === "object" && !Array.isArray(value);
+const envName = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const nonempty = (value) =>
+    typeof value === "string" && value.trim() !== "" && !value.includes("\0");
+const stringList = (value) =>
+    Array.isArray(value) && value.every((item) => typeof item === "string" && !item.includes("\0"));
+const allowed = (obj, fields) => Object.keys(obj).find((key) => !fields.includes(key));
+const modeNames = new Set(["claude", "codex"]);
+
+function invalidHandler(event, mode, hook) {
+    if (!isObject(hook)) {
+        return "expected a command handler object";
+    }
+    if (hook.type !== "command") {
+        return "only type: command is supported";
+    }
+    const unknown = allowed(hook, [
+        "type",
+        "command",
+        "args",
+        "timeout",
+        "onFailure",
+        "statusMessage",
+        "shell",
+        "if",
+        "once",
+        "async",
+        "asyncRewake",
+        "commandWindows",
+        "additionalContextLimit",
+    ]);
+    if (unknown) {
+        return `unsupported handler field: ${unknown}`;
+    }
+    if (!nonempty(hook.command)) {
+        return "command must be a nonempty string without NUL bytes";
+    }
+    if (hook.args !== undefined && !stringList(hook.args)) {
+        return "args must be an array of strings without NUL bytes";
+    }
+    if (
+        hook.timeout !== undefined &&
+        !(Number.isFinite(hook.timeout) && hook.timeout >= 0.001 && hook.timeout <= 600)
+    ) {
+        return "timeout must be a number between 0.001 and 600 seconds";
+    }
+    if (hook.onFailure !== undefined && !["continue", "block"].includes(hook.onFailure)) {
+        return "invalid onFailure value";
+    }
+    if (hook.onFailure === "block" && !blockingEvents.has(event)) {
+        return "Pi cannot block this event on hook failure";
+    }
+    if (hook.statusMessage !== undefined && typeof hook.statusMessage !== "string") {
+        return "statusMessage must be a string";
+    }
+    for (const key of ["async", "asyncRewake", "once"]) {
+        if (hook[key] !== undefined && hook[key] !== false) {
+            return `${key} is unsupported for Pi hooks (omit it or use false)`;
+        }
+    }
+    if (hook.commandWindows !== undefined && typeof hook.commandWindows !== "string") {
+        return "commandWindows must be a string";
+    }
+    if (
+        hook.additionalContextLimit !== undefined &&
+        !(Number.isInteger(hook.additionalContextLimit) && hook.additionalContextLimit > 0)
+    ) {
+        return "additionalContextLimit must be a positive integer";
+    }
+    if (hook.shell !== undefined && hook.shell !== "bash") {
+        return "shell must be bash on supported platforms";
+    }
+    if (
+        hook.if !== undefined &&
+        !(
+            mode === "claude" &&
+            toolEvents.has(event) &&
+            typeof hook.if === "string" &&
+            /^[\w-]+(?:\([^()\n]+\))?$/.test(hook.if)
+        )
+    ) {
+        return "if requires a Claude tool matcher such as Bash(git *)";
+    }
+}
+
+export function parseConfig(data, file, scope, report) {
+    const records = new Map();
+    const error = (where, reason) => report(`${file}${where ? ` ${where}` : ""}: ${reason}`);
+    const result = { records, projectEnv: [] };
+    if (!isObject(data)) {
+        error("", "expected a JSON object");
+        return result;
+    }
+    const unknown = allowed(data, [
+        "$schema",
+        "version",
+        "description",
+        "disableAllHooks",
+        "projectEnv",
+        "hooks",
+    ]);
+    if (unknown) {
+        error("", `unsupported configuration field: ${unknown}`);
+    }
+    if (data.version !== undefined && data.version !== 1) {
+        error("", "unsupported configuration version (expected 1)");
+        return result;
+    }
+    if (data.$schema !== undefined && typeof data.$schema !== "string") {
+        error("", "$schema must be a string");
+    }
+    if (data.description !== undefined && typeof data.description !== "string") {
+        error("", "description must be a string");
+    }
+    if (data.projectEnv !== undefined) {
+        if (scope === "project") {
+            error("", "projectEnv must be set in the global file");
+        } else if (
+            stringList(data.projectEnv) &&
+            data.projectEnv.every((name) => envName.test(name))
+        ) {
+            result.projectEnv = data.projectEnv;
+        } else {
+            error("", "projectEnv must contain environment variable names");
+        }
+    }
+    if (data.disableAllHooks !== undefined && typeof data.disableAllHooks !== "boolean") {
+        error("", "disableAllHooks must be boolean");
+    }
+    if (data.disableAllHooks === true) {
+        return result;
+    }
+    if (!isObject(data.hooks)) {
+        error("", "hooks must be an object");
+        return result;
+    }
+    for (const [event, groups] of Object.entries(data.hooks)) {
+        if (!events.includes(event)) {
+            error(event, "unsupported hook event: no equivalent in this extension's Pi contract");
+            continue;
+        }
+        if (!Array.isArray(groups)) {
+            error(event, "expected an array of hook groups");
+            continue;
+        }
+        const entries = [];
+        records.set(event, entries);
+        for (const [groupIndex, group] of groups.entries()) {
+            const where = `${event}[${groupIndex}]`;
+            if (!isObject(group) || !Array.isArray(group.hooks) || group.hooks.length === 0) {
+                error(where, "expected a group with a nonempty hooks array");
+                continue;
+            }
+            const field = allowed(group, ["matcher", "compatibility", "hooks"]);
+            const mode = group.compatibility ?? "claude";
+            let groupError = field ? `unsupported group field: ${field}` : undefined;
+            if (!modeNames.has(mode)) {
+                groupError ??= "invalid compatibility";
+            }
+            if (group.matcher !== undefined && typeof group.matcher !== "string") {
+                groupError ??= "matcher must be a string";
+            }
+            if (mode === "codex" && event === "PostToolUseFailure") {
+                groupError ??= "Codex delivers tool errors to PostToolUse";
+            }
+            let matcher;
+            if (
+                !groupError &&
+                group.matcher &&
+                group.matcher !== "*" &&
+                !unfilteredEvents.has(event)
+            ) {
+                try {
+                    matcher = new RegExp(group.matcher);
+                } catch {
+                    groupError = "invalid matcher regular expression";
+                }
+            }
+            if (groupError) {
+                error(where, groupError);
+            }
+            for (const [index, hook] of group.hooks.entries()) {
+                const key = `${where}.hooks[${index}]`;
+                const invalid = groupError ?? invalidHandler(event, mode, hook);
+                if (invalid) {
+                    if (!groupError) {
+                        error(key, invalid);
+                    }
+                    // A malformed protective handler must not silently open its configured gate.
+                    if (hook?.onFailure !== "block" || !blockingEvents.has(event)) {
+                        continue;
+                    }
+                }
+                entries.push({
+                    hook,
+                    matcher,
+                    mode,
+                    scope,
+                    location: `${file} ${key}`,
+                    invalid: Boolean(invalid),
+                });
+            }
+        }
+    }
+    return result;
+}
+
+export function loadConfig({ globalFile, projectFile, trusted, report }) {
+    function load(file, scope) {
+        let source;
+        try {
+            source = readFileSync(file, "utf8");
+        } catch (error) {
+            if (error.code !== "ENOENT") {
+                report(`${file}: could not read hooks configuration (${error.code ?? "error"})`);
+            }
+            return { records: new Map(), projectEnv: [] };
+        }
+        let data;
+        try {
+            data = JSON.parse(source);
+        } catch {
+            report(`${file}: invalid JSON`);
+            return { records: new Map(), projectEnv: [] };
+        }
+        return parseConfig(data, file, scope, report);
+    }
+    const global = load(globalFile, "global");
+    const project = trusted ? load(projectFile, "project") : undefined;
+    return {
+        projectEnv: global.projectEnv,
+        forEvent: (event) => [
+            ...(global.records.get(event) ?? []),
+            ...(project?.records.get(event) ?? []),
+        ],
+    };
+}

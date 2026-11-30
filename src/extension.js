@@ -1,0 +1,478 @@
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+
+import { loadConfig } from "./config.js";
+import { hookEnvironment, runCommand } from "./process.js";
+import { interpret, matchesIf, replacement, toolPayload } from "./protocol.js";
+
+const customType = "pi-hooks";
+const message = (content) => ({ customType, content, display: false });
+const defaultTimeout = (event) =>
+    event === "SessionEnd" ? 1.5 : event === "UserPromptSubmit" ? 30 : 60;
+const compactTrigger = (event) => (event.reason === "manual" ? "manual" : "auto");
+const endReasons = { new: "clear", resume: "resume", fork: "resume", quit: "other" };
+
+function report(ctx, diagnostic) {
+    const line = `[pi-hooks] ${diagnostic}`;
+    if (ctx.hasUI) {
+        ctx.ui.notify(line, "warning");
+    } else {
+        console.error(line);
+    }
+}
+
+function safeFeedback(value, projectEnv) {
+    if (!value) {
+        return value;
+    }
+    let text = value;
+    const sensitive = Object.entries(process.env)
+        .filter(
+            ([key, secret]) =>
+                secret &&
+                (projectEnv.includes(key) ||
+                    /TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|AUTH/i.test(key)),
+        )
+        .map(([, secret]) => secret)
+        .toSorted((first, second) => second.length - first.length);
+    for (const secret of sensitive) {
+        text = text.replaceAll(secret, () => "[redacted]");
+    }
+    // eslint-disable-next-line no-control-regex -- Strip terminal control sequences from hook messages.
+    return text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "").slice(0, 10_000);
+}
+
+function toolData(event) {
+    return { name: event.toolName, id: event.toolCallId, input: event.input };
+}
+
+// Session wiring and context delivery adapted from @cheetahbyte/pi-hooks.
+export function registerHooks(pi, { getAgentDir, projectDir }) {
+    let config;
+    let pending = [];
+    let continued = false;
+    const preContext = new Map();
+
+    async function fire(
+        event,
+        ctx,
+        { fields = {}, subject, tool, signal, deadline, codexOnly } = {},
+    ) {
+        const aggregate = {
+            contexts: [],
+            blocked: undefined,
+            stop: undefined,
+            replaceResult: false,
+            continueForContext: false,
+        };
+        const seen = new Set();
+        const projectEnv = config?.projectEnv ?? [];
+        const feedback = (value) => safeFeedback(value, projectEnv);
+        let inputProtected = false;
+        for (const entry of config?.forEvent(event) ?? []) {
+            if (codexOnly && entry.mode !== "codex") {
+                continue;
+            }
+            if (entry.scope === "project" && !ctx.isProjectTrusted()) {
+                continue;
+            }
+            if (deadline !== undefined && performance.now() >= deadline) {
+                report(ctx, `${entry.location}: session shutdown budget exhausted`);
+                break;
+            }
+            const { hook, mode, scope, location } = entry;
+            const payload = tool && toolPayload(mode, tool.name, tool.input, ctx.cwd);
+            const subjects = payload?.subjects ?? (subject ? [subject(mode)] : []);
+            if (entry.matcher && !subjects.some((name) => entry.matcher.test(name))) {
+                continue;
+            }
+            if (
+                !entry.invalid &&
+                hook.if &&
+                !matchesIf(hook.if, subjects, payload.input, ctx.cwd)
+            ) {
+                // A later rewrite must not introduce an input the earlier policy would match.
+                if (event === "PreToolUse" && hook.onFailure === "block") {
+                    inputProtected = true;
+                }
+                continue;
+            }
+            const key = JSON.stringify([
+                scope,
+                mode,
+                hook.command,
+                hook.args,
+                hook.shell ?? null,
+                hook.timeout ?? defaultTimeout(event),
+                hook.onFailure ?? "continue",
+                hook.if,
+                hook.additionalContextLimit,
+                entry.invalid ? location : null,
+            ]);
+            if (seen.has(key)) {
+                continue;
+            }
+            seen.add(key);
+
+            const fail = (error) => {
+                const details = `${location}: ${error}`;
+                report(ctx, details);
+                if (hook.onFailure === "block") {
+                    aggregate.blocked ??= details;
+                }
+            };
+            if (entry.invalid) {
+                fail("invalid protective configuration");
+                break;
+            }
+            const data = {
+                session_id: ctx.sessionManager.getSessionId(),
+                transcript_path:
+                    ctx.sessionManager.getSessionFile() ?? (mode === "codex" ? null : ""),
+                cwd: ctx.cwd,
+                hook_event_name: event,
+                ...(ctx.model?.id ? { model: ctx.model.id } : {}),
+                ...(mode === "claude" ||
+                !["PreCompact", "PostCompact", "SessionEnd"].includes(event)
+                    ? { permission_mode: "default" }
+                    : {}),
+                ...(typeof fields === "function" ? fields(mode) : fields),
+                ...(payload
+                    ? { tool_name: payload.tool, tool_input: payload.input, tool_use_id: tool.id }
+                    : {}),
+            };
+            let input;
+            try {
+                input = JSON.stringify(data);
+            } catch {
+                fail("could not encode hook input");
+                if (aggregate.blocked) {
+                    break;
+                }
+                continue;
+            }
+
+            const requested = hook.timeout ?? defaultTimeout(event);
+            const timeout =
+                deadline === undefined
+                    ? requested
+                    : Math.min(requested, (deadline - performance.now()) / 1_000);
+            // eslint-disable-next-line no-await-in-loop -- Hooks run in configuration order.
+            const result = await runCommand(hook, {
+                cwd: ctx.cwd,
+                env: hookEnvironment(scope, projectEnv, mode, ctx.cwd),
+                input,
+                timeout,
+                signal,
+            });
+            const outcome = interpret(event, mode, result, hook.onFailure);
+            if (outcome.error) {
+                fail(outcome.error);
+                if (aggregate.blocked || result.kind === "cancelled") {
+                    break;
+                }
+                continue;
+            }
+            if (outcome.notice) {
+                report(
+                    ctx,
+                    `${location}: ${ctx.hasUI ? feedback(outcome.notice) : "hook supplied a system message"}`,
+                );
+            }
+            if (outcome.context) {
+                if (event === "Stop" && mode === "claude") {
+                    aggregate.continueForContext = true;
+                }
+                aggregate.contexts.push(
+                    feedback(outcome.context).slice(
+                        0,
+                        Math.min(10_000, hook.additionalContextLimit ?? 10_000),
+                    ),
+                );
+            }
+            aggregate.blocked ??= outcome.block
+                ? feedback(outcome.block).trim() || "Hook rejected the action"
+                : undefined;
+            aggregate.stop ??= outcome.stop
+                ? feedback(outcome.stop).trim() || "Hook requested a stop"
+                : undefined;
+            if (event === "PostToolUse" && mode === "codex" && (outcome.block || outcome.stop)) {
+                aggregate.replaceResult = true;
+            }
+
+            if (event === "PreToolUse" && (aggregate.stop || aggregate.blocked)) {
+                break;
+            }
+            if (
+                outcome.ask &&
+                !(
+                    ctx.hasUI &&
+                    // eslint-disable-next-line no-await-in-loop -- Confirm this policy before proceeding.
+                    (await ctx.ui.confirm(`Allow ${tool.name}?`, feedback(outcome.ask)))
+                )
+            ) {
+                aggregate.blocked = "Tool call was not approved";
+                break;
+            }
+            if (outcome.updatedInput) {
+                const shipped = pi
+                    .getAllTools()
+                    .some(
+                        ({ name, sourceInfo }) =>
+                            name === tool.name &&
+                            sourceInfo?.source === "builtin" &&
+                            sourceInfo.path === `builtin:${name}`,
+                    );
+                const next = shipped
+                    ? replacement(tool.name, mode, outcome.updatedInput)
+                    : undefined;
+                if (!next) {
+                    fail("unsupported or invalid replacement arguments");
+                    if (aggregate.blocked) {
+                        break;
+                    }
+                } else if (inputProtected && !isDeepStrictEqual(next, tool.input)) {
+                    fail("replacement would change arguments already checked by a protective hook");
+                    if (aggregate.blocked) {
+                        break;
+                    }
+                } else {
+                    tool.input = next;
+                }
+            }
+            if (event === "PreToolUse" && hook.onFailure === "block") {
+                inputProtected = true;
+            }
+        }
+        return aggregate;
+    }
+
+    async function start(source, ctx) {
+        const result = await fire("SessionStart", ctx, {
+            fields: { source },
+            subject: () => source,
+        });
+        if (source === "compact" && !ctx.isIdle() && result.contexts.length) {
+            pi.sendMessage(message(result.contexts.join("\n\n")), { deliverAs: "steer" });
+        } else {
+            pending.push(...result.contexts);
+        }
+    }
+
+    pi.on("session_start", async (event, ctx) => {
+        config = loadConfig({
+            globalFile: join(getAgentDir(), "hooks.json"),
+            projectFile: join(ctx.cwd, projectDir, "hooks.json"),
+            trusted: ctx.isProjectTrusted(),
+            report: (diagnostic) => report(ctx, diagnostic),
+        });
+        pending = [];
+        continued = false;
+        preContext.clear();
+        if (event.reason !== "reload") {
+            await start(event.reason === "new" ? "clear" : event.reason, ctx);
+        }
+    });
+
+    pi.on("session_shutdown", async (event, ctx) => {
+        if (event.reason === "reload") {
+            return;
+        }
+        const reason = (mode) =>
+            mode === "codex" ? "other" : (endReasons[event.reason] ?? "other");
+        await fire("SessionEnd", ctx, {
+            fields: (mode) => ({ reason: reason(mode) }),
+            subject: reason,
+            deadline: performance.now() + 3_000,
+        });
+    });
+
+    pi.on("input", async (event, ctx) => {
+        if (event.source === "extension") {
+            return;
+        }
+        const outcome = await fire("UserPromptSubmit", ctx, {
+            fields: { prompt: event.text },
+            signal: ctx.signal,
+        });
+        if (outcome.blocked || outcome.stop) {
+            report(ctx, `Prompt blocked: ${outcome.blocked ?? outcome.stop}`);
+            return { action: "handled" };
+        }
+        if (!outcome.contexts.length) {
+            return;
+        }
+        if (ctx.isIdle()) {
+            pending.push(...outcome.contexts);
+        } else {
+            pi.sendMessage(message(outcome.contexts.join("\n\n")), {
+                deliverAs: event.streamingBehavior ?? "steer",
+            });
+        }
+    });
+
+    pi.on("before_agent_start", () => {
+        continued = false;
+        if (!pending.length) {
+            return;
+        }
+        const content = pending.splice(0).join("\n\n");
+        return { message: message(content) };
+    });
+
+    pi.on("tool_call", async (event, ctx) => {
+        const tool = toolData(event);
+        const outcome = await fire("PreToolUse", ctx, { tool, signal: ctx.signal });
+        if (outcome.stop) {
+            return { block: true, reason: outcome.stop, terminate: true };
+        }
+        if (outcome.blocked) {
+            return { block: true, reason: outcome.blocked };
+        }
+        if (ctx.signal?.aborted) {
+            return;
+        }
+        if (tool.input !== event.input) {
+            for (const key of Object.keys(event.input)) {
+                delete event.input[key];
+            }
+            Object.assign(event.input, tool.input);
+        }
+        if (outcome.contexts.length) {
+            preContext.set(event.toolCallId, outcome.contexts);
+        }
+    });
+
+    pi.on("tool_result", async (event, ctx) => {
+        const plaintext = () =>
+            event.content
+                .filter((part) => part.type === "text")
+                .map((part) => part.text)
+                .join("\n");
+        const fields = (mode) =>
+            event.isError && mode === "claude"
+                ? { error: plaintext(), is_interrupt: ctx.signal?.aborted ?? false }
+                : {
+                      tool_response:
+                          mode === "codex"
+                              ? plaintext()
+                              : {
+                                    content: event.content,
+                                    details: event.details,
+                                    structuredContent: event.structuredContent,
+                                },
+                  };
+        const prefix = preContext.get(event.toolCallId) ?? [];
+        preContext.delete(event.toolCallId);
+        const tool = toolData(event);
+        const outcome = event.isError
+            ? await fire("PostToolUseFailure", ctx, { tool, fields, signal: ctx.signal })
+            : await fire("PostToolUse", ctx, { tool, fields, signal: ctx.signal });
+        // Codex routes tool execution errors through PostToolUse as well.
+        if (event.isError) {
+            const codex = await fire("PostToolUse", ctx, {
+                tool,
+                fields,
+                signal: ctx.signal,
+                codexOnly: true,
+            });
+            outcome.contexts.push(...codex.contexts);
+            outcome.blocked ??= codex.blocked;
+            if (codex.stop) {
+                outcome.stop ??= codex.stop;
+            }
+            outcome.replaceResult ||= codex.replaceResult;
+        }
+        const feedback = [
+            ...prefix,
+            ...outcome.contexts,
+            ...[outcome.blocked, outcome.stop].filter(Boolean),
+        ];
+        if (!feedback.length) {
+            return;
+        }
+        const content = [
+            ...(outcome.replaceResult ? [] : event.content),
+            { type: "text", text: feedback.join("\n\n") },
+        ];
+        return {
+            content,
+            ...(outcome.replaceResult ? {} : { structuredContent: event.structuredContent }),
+        };
+    });
+
+    pi.on("tool_execution_end", (event) => {
+        preContext.delete(event.toolCallId);
+    });
+
+    pi.on("agent_before_settle", async (event, ctx) => {
+        if (event.outcome !== "completed") {
+            return;
+        }
+        const last = event.context.contextMessages.findLast((entry) => entry.role === "assistant");
+        const lastText =
+            last?.content
+                .filter((part) => part.type === "text")
+                .map((part) => part.text)
+                .join("\n") ?? null;
+        const outcome = await fire("Stop", ctx, {
+            fields: {
+                stop_hook_active: continued,
+                last_assistant_message: lastText,
+            },
+            signal: ctx.signal,
+        });
+        if (outcome.stop || ctx.signal?.aborted) {
+            return;
+        }
+        const shouldContinue = Boolean(
+            !continued && (outcome.blocked || outcome.continueForContext),
+        );
+        if (shouldContinue) {
+            continued = true;
+        }
+        const feedback = [
+            ...outcome.contexts,
+            ...(shouldContinue && outcome.blocked ? [outcome.blocked] : []),
+        ];
+        if (!feedback.length) {
+            return;
+        }
+        return {
+            entries: [
+                ...event.entries,
+                { type: "custom_message", ...message(feedback.join("\n\n")) },
+            ],
+            ...(shouldContinue ? { continue: true } : {}),
+        };
+    });
+
+    pi.on("session_before_compact", async (event, ctx) => {
+        const trigger = compactTrigger(event);
+        const outcome = await fire("PreCompact", ctx, {
+            fields: (mode) => ({
+                trigger,
+                ...(mode === "claude"
+                    ? { custom_instructions: event.customInstructions ?? null }
+                    : {}),
+            }),
+            subject: () => trigger,
+            signal: event.signal,
+        });
+        if (!outcome.blocked && !outcome.stop) {
+            return;
+        }
+        report(ctx, `Compaction blocked: ${outcome.blocked ?? outcome.stop}`);
+        return { cancel: true };
+    });
+
+    pi.on("session_compact", async (event, ctx) => {
+        const trigger = compactTrigger(event);
+        await fire("PostCompact", ctx, {
+            fields: { trigger, compact_summary: event.compactionEntry.summary },
+            subject: () => trigger,
+            signal: ctx.signal,
+        });
+        await start("compact", ctx);
+    });
+}
