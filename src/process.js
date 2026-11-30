@@ -101,12 +101,10 @@ export function runCommand(hook, { cwd, env, input, timeout, signal }) {
             clearTimeout(timer);
             signal?.removeEventListener("abort", abort);
             // Hooks are synchronous. Reap descendants that closed their inherited pipes.
-            if (child.pid) {
-                killGroup();
-            }
             if (failure) {
                 return resolve({ kind: failure });
             }
+            killGroup();
             if (code === null) {
                 return resolve({ kind: "terminated by signal" });
             }

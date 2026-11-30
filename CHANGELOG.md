@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- Match background shell commands and avoid excessive wildcard matching time.
+- Preserve ordinary diagnostic text when masking sensitive environment values.
+- Clear unused prompt hook context before the next input.
+
 ## 0.1.0 — 2026-11-30
 
 ### Added

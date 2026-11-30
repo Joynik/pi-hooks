@@ -513,3 +513,69 @@ test("a denial survives sanitization and project environment values stay out of 
     });
     assert.deepEqual(result, { block: true, reason: "Hook rejected the action" });
 });
+
+test("conditional matchers handle background commands and repeated wildcards", () => {
+    const cwd = "/p";
+    const bash = (pattern, command) => matchesIf(`Bash(${pattern})`, ["Bash"], { command }, cwd);
+    assert.ok(bash("echo done", "true & echo done"));
+    assert.equal(bash("echo done", "true & echo later"), false);
+    assert.equal(bash("echo * * * * *x", `echo ${"a ".repeat(200)}a`), false);
+
+    const file = (pattern, path) =>
+        matchesIf(`Read(${pattern})`, ["Read"], { file_path: path }, cwd);
+    assert.ok(file("src/**/*.js", "/p/src/main.js"));
+    assert.ok(file("src/**/*.js", "/p/src/lib/main.js"));
+    assert.equal(file("src/*.js", "/p/src/lib/main.js"), false);
+    assert.equal(file("src/**/**/**/**/**/x.js", `/p/src/${"a/".repeat(200)}main.js`), false);
+});
+
+test("diagnostics preserve ordinary words and short numbers", async (t) => {
+    const names = ["GIT_AUTHOR_NAME", "ENABLE_KEYBOARD", "PI_HOOK_TEST_TOKEN", "PI_HOOK_TEST_KEY"];
+    const before = names.map((name) => process.env[name]);
+    for (const [index, value] of ["Joe", "1", "fixture-secret-token", "2026"].entries()) {
+        process.env[names[index]] = value;
+    }
+    t.after(() => {
+        for (const [index, name] of names.entries()) {
+            if (before[index] === undefined) {
+                delete process.env[name];
+            } else {
+                process.env[name] = before[index];
+            }
+        }
+    });
+    const f = fixture(
+        t,
+        config({
+            SessionStart: [
+                group([
+                    handler("printf 'build 2026 ok, user 1, author Joe, fixture-secret-token'"),
+                ]),
+            ],
+        }),
+    );
+    await f.emit("session_start", { reason: "startup" });
+    assert.equal(
+        (await f.emit("before_agent_start", {})).message.content,
+        "build 2026 ok, user 1, author Joe, [redacted]",
+    );
+});
+
+test("a later prompt does not inherit context from a prompt that never started", async (t) => {
+    const f = fixture(
+        t,
+        config({
+            SessionStart: [group([handler("printf session-context")])],
+            UserPromptSubmit: [
+                group([handler("case $(cat) in *abandoned*) printf abandoned-context;; esac")]),
+            ],
+        }),
+    );
+    await f.emit("session_start", { reason: "startup" });
+    await f.emit("input", { source: "interactive", text: "abandoned" });
+    await f.emit("input", { source: "interactive", text: "next" });
+    assert.equal(
+        (await f.emit("before_agent_start", { messageType: "user" })).message.content,
+        "session-context",
+    );
+});

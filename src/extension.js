@@ -10,7 +10,11 @@ const message = (content) => ({ customType, content, display: false });
 const defaultTimeout = (event) =>
     event === "SessionEnd" ? 1.5 : event === "UserPromptSubmit" ? 30 : 60;
 const compactTrigger = (event) => (event.reason === "manual" ? "manual" : "auto");
-const endReasons = { new: "clear", resume: "resume", fork: "resume", quit: "other" };
+const endReasons = new Map([
+    ["new", "clear"],
+    ["resume", "resume"],
+    ["fork", "resume"],
+]);
 
 function report(ctx, diagnostic) {
     const line = `[pi-hooks] ${diagnostic}`;
@@ -31,7 +35,10 @@ function safeFeedback(value, projectEnv) {
             ([key, secret]) =>
                 secret &&
                 (projectEnv.includes(key) ||
-                    /TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|AUTH/i.test(key)),
+                    (secret.length >= 8 &&
+                        /(?:^|_)(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIALS?|AUTH)(?:_|$)/i.test(
+                            key,
+                        ))),
         )
         .map(([, secret]) => secret)
         .toSorted((first, second) => second.length - first.length);
@@ -50,6 +57,7 @@ function toolData(event) {
 export function registerHooks(pi, { getAgentDir, projectDir }) {
     let config;
     let pending = [];
+    let pendingPrompt = [];
     let continued = false;
     const preContext = new Map();
 
@@ -267,6 +275,7 @@ export function registerHooks(pi, { getAgentDir, projectDir }) {
             report: (diagnostic) => report(ctx, diagnostic),
         });
         pending = [];
+        pendingPrompt = [];
         continued = false;
         preContext.clear();
         if (event.reason !== "reload") {
@@ -279,7 +288,7 @@ export function registerHooks(pi, { getAgentDir, projectDir }) {
             return;
         }
         const reason = (mode) =>
-            mode === "codex" ? "other" : (endReasons[event.reason] ?? "other");
+            mode === "codex" ? "other" : (endReasons.get(event.reason) ?? "other");
         await fire("SessionEnd", ctx, {
             fields: (mode) => ({ reason: reason(mode) }),
             subject: reason,
@@ -288,6 +297,8 @@ export function registerHooks(pi, { getAgentDir, projectDir }) {
     });
 
     pi.on("input", async (event, ctx) => {
+        // Input runs before Pi validates the model and auth. A prompt can fail to start.
+        pendingPrompt = [];
         if (event.source === "extension") {
             return;
         }
@@ -303,7 +314,7 @@ export function registerHooks(pi, { getAgentDir, projectDir }) {
             return;
         }
         if (ctx.isIdle()) {
-            pending.push(...outcome.contexts);
+            pendingPrompt = outcome.contexts;
         } else {
             pi.sendMessage(message(outcome.contexts.join("\n\n")), {
                 deliverAs: event.streamingBehavior ?? "steer",
@@ -311,13 +322,16 @@ export function registerHooks(pi, { getAgentDir, projectDir }) {
         }
     });
 
-    pi.on("before_agent_start", () => {
+    pi.on("before_agent_start", (event) => {
         continued = false;
-        if (!pending.length) {
-            return;
+        const contexts = pending.splice(0);
+        if (event.messageType === "user") {
+            contexts.push(...pendingPrompt);
         }
-        const content = pending.splice(0).join("\n\n");
-        return { message: message(content) };
+        pendingPrompt = [];
+        if (contexts.length) {
+            return { message: message(contexts.join("\n\n")) };
+        }
     });
 
     pi.on("tool_call", async (event, ctx) => {
@@ -410,11 +424,12 @@ export function registerHooks(pi, { getAgentDir, projectDir }) {
             return;
         }
         const last = event.context.contextMessages.findLast((entry) => entry.role === "assistant");
-        const lastText =
-            last?.content
-                .filter((part) => part.type === "text")
-                .map((part) => part.text)
-                .join("\n") ?? null;
+        const lastText = Array.isArray(last?.content)
+            ? last.content
+                  .filter((part) => part.type === "text")
+                  .map((part) => part.text)
+                  .join("\n")
+            : null;
         const outcome = await fire("Stop", ctx, {
             fields: {
                 stop_hook_active: continued,

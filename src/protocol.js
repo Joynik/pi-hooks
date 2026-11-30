@@ -46,11 +46,9 @@ export function matchesIf(rule, subjects, input, cwd) {
         if (/[^\w \t\n./:=+,@%&;|-]/.test(input.command)) {
             return true;
         }
-        const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*");
-        const match = new RegExp(`^${escaped}$`);
         return input.command
-            .split(/&&|\|\||[;|\n]/)
-            .some((part) => match.test(part.trim().replace(/^(\w+=\S+\s+)+/, "")));
+            .split(/[&|;\n]+/)
+            .some((part) => matchGlob(pattern, part.trim().replace(/^(\w+=\S+\s+)+/, "")));
     }
     if (typeof input.file_path === "string") {
         // Test both absolute and project-relative paths with the host's glob semantics.
@@ -66,14 +64,39 @@ function globPath(path, cwd, pattern) {
         : pattern.startsWith("/")
           ? path
           : relative;
-    const escaped = pattern
-        .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
-        .replace(/\*\*\//g, "\x01")
-        .replace(/\*\*/g, "\x02")
-        .replaceAll("*", "[^/]*")
-        .replaceAll("\x01", "(?:.*/)?")
-        .replaceAll("\x02", ".*");
-    return new RegExp(`^${escaped}$`).test(subject);
+    return matchGlob(pattern, subject, true);
+}
+
+function matchGlob(pattern, subject, pathMode = false) {
+    if (!pattern.includes("*")) {
+        return pattern === subject;
+    }
+    const tokens = pathMode ? /\*\*\/|\*\*|\*|[^*]/g : /\*+|[^*]/g;
+    // Each row tracks which subject prefixes the parsed tokens can match.
+    let previous = new Uint8Array(subject.length + 1);
+    let current = new Uint8Array(previous.length);
+    previous[0] = 1;
+    for (const [token] of pattern.matchAll(tokens)) {
+        const wildcard = token.startsWith("*");
+        const directories = pathMode && token === "**/";
+        const segment = pathMode && token === "*";
+        let seenPrefix = previous[0];
+        current[0] = wildcard ? previous[0] : 0;
+        for (let end = 1; end <= subject.length; end++) {
+            const character = subject[end - 1];
+            if (directories) {
+                current[end] = previous[end] || (character === "/" && seenPrefix);
+            } else if (wildcard) {
+                current[end] =
+                    previous[end] || (current[end - 1] && (!segment || character !== "/"));
+            } else {
+                current[end] = previous[end - 1] && character === token;
+            }
+            seenPrefix ||= previous[end];
+        }
+        [previous, current] = [current, previous];
+    }
+    return Boolean(previous[subject.length]);
 }
 
 const text = (value) => typeof value === "string" && value.length > 0 && !value.includes("\0");

@@ -103,6 +103,10 @@ context. An object-shaped JSON response can contain `systemMessage` or
 Exit 2 takes feedback from stderr or a Claude JSON blocking reason. For `Stop`, blocking asks Pi to
 continue once. `continue: false` on `Stop` takes precedence over requests to continue.
 
+In Claude mode, valid JSON can control the action when a hook exits with a code other than 0 or 2.
+With `onFailure: "block"`, such an exit counts as a command failure. Codex mode also treats it as a
+command failure. Use exit 0 when returning a JSON decision.
+
 Return `hookSpecificOutput.updatedInput` to replace arguments for Pi's built-in `bash`, `read`,
 `write` or `edit`. Codex also requires `permissionDecision: "allow"` in the same response. Invalid
 replacements keep the previously accepted arguments. Claude `ask` requires the Pi UI; without it,
