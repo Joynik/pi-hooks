@@ -1,6 +1,6 @@
 {
     "name": "pi-command-hooks",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "description": "Run Codex and Claude Code-style command hooks in Pi.",
     "keywords": [
         "hooks",
@@ -8,6 +8,10 @@
         "pi-package"
     ],
     "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/Joynik/pi-hooks.git"
+    },
     "files": [
         "src",
         "examples",
@@ -19,6 +23,8 @@
         "test": "node --test"
     },
     "devDependencies": {
+        "@earendil-works/pi-coding-agent": "1.7.0",
+        "@types/node": "^22.0.0",
         "knip": "^6.45.1"
     },
     "peerDependencies": {

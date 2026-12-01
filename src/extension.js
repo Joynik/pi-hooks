@@ -61,6 +61,13 @@ export function registerHooks(pi, { getAgentDir, projectDir }) {
     let continued = false;
     const preContext = new Map();
 
+    /**
+     * @param {string} event
+     * @param {import("@earendil-works/pi-coding-agent").ExtensionContext} ctx
+     * @param {{fields?: Record<string, unknown> | ((mode: string) => Record<string, unknown>),
+     * subject?: (mode: string) => string, tool?: ReturnType<typeof toolData>,
+     * signal?: AbortSignal, deadline?: number, codexOnly?: boolean}} [options]
+     */
     async function fire(
         event,
         ctx,

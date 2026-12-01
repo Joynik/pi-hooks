@@ -27,6 +27,10 @@ function expand(value, env) {
 }
 
 // Shell and explicit argv execution adapted from @cheetahbyte/pi-hooks.
+/**
+ * @param {{command: string, args?: string[], shell?: string}} hook
+ * @param {{cwd: string, env: NodeJS.ProcessEnv, input: string, timeout: number, signal?: AbortSignal}} options
+ */
 export function runCommand(hook, { cwd, env, input, timeout, signal }) {
     return new Promise((resolve) => {
         if (signal?.aborted) {

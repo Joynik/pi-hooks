@@ -204,13 +204,15 @@ test("project command environment requires a global allowlist entry", () => {
     assert.equal(hookEnvironment("global", [], "codex", "/project", env).PRIVATE_TOKEN, "hidden");
 });
 
-for (const [name, hook, message] of [
+/** @type {[string, ReturnType<typeof handler>, RegExp][]} */
+const protectiveCases = [
     ["explicit denial", handler("printf denied >&2; exit 2"), /denied/],
     ["timeout", handler("/bin/sleep", { args: ["1"], timeout: 0.02 }), /timeout/],
     ["missing executable", handler("/missing/pi-hook-test", { args: [] }), /launch error/],
     ["missing shell command", handler("pi-test-hook-command-does-not-exist"), /shell launch error/],
     ["invalid reply", handler("printf '{bad}'"), /invalid response/],
-]) {
+];
+for (const [name, hook, message] of protectiveCases) {
     test(`protective PreToolUse blocks on ${name}`, async (t) => {
         const f = fixture(
             t,
@@ -362,7 +364,7 @@ test("Stop requests a single continuation and exposes the latest assistant text"
     const records = readFileSync(join(f.cwd, "stop.jsonl"), "utf8")
         .trim()
         .split("\n")
-        .map(JSON.parse);
+        .map((line) => JSON.parse(line));
     assert.deepEqual(
         records.map(({ stop_hook_active }) => stop_hook_active),
         [false, true],

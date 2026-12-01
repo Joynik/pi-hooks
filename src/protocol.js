@@ -85,12 +85,13 @@ function matchGlob(pattern, subject, pathMode = false) {
         for (let end = 1; end <= subject.length; end++) {
             const character = subject[end - 1];
             if (directories) {
-                current[end] = previous[end] || (character === "/" && seenPrefix);
+                current[end] = Number(previous[end] || (character === "/" && seenPrefix));
             } else if (wildcard) {
-                current[end] =
-                    previous[end] || (current[end - 1] && (!segment || character !== "/"));
+                current[end] = Number(
+                    previous[end] || (current[end - 1] && (!segment || character !== "/")),
+                );
             } else {
-                current[end] = previous[end - 1] && character === token;
+                current[end] = Number(previous[end - 1] && character === token);
             }
             seenPrefix ||= previous[end];
         }

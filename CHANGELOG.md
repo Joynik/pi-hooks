@@ -2,8 +2,11 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-02
+
 ### Fixed
 
+- Include the GitHub repository link in the package metadata for the Pi catalog.
 - Match background shell commands and avoid excessive wildcard matching time.
 - Preserve ordinary diagnostic text when masking sensitive environment values.
 - Clear unused prompt hook context before the next input.
