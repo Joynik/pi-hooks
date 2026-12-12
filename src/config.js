@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 
-export const events = [
+const events = new Set([
     "SessionStart",
     "SessionEnd",
     "UserPromptSubmit",
@@ -10,11 +10,11 @@ export const events = [
     "Stop",
     "PreCompact",
     "PostCompact",
-];
+]);
 
-export const toolEvents = new Set(["PreToolUse", "PostToolUse", "PostToolUseFailure"]);
-export const blockingEvents = new Set(["UserPromptSubmit", "PreToolUse", "PreCompact"]);
-export const unfilteredEvents = new Set(["UserPromptSubmit", "Stop"]);
+const toolEvents = new Set(["PreToolUse", "PostToolUse", "PostToolUseFailure"]);
+const blockingEvents = new Set(["UserPromptSubmit", "PreToolUse", "PreCompact"]);
+const unfilteredEvents = new Set(["UserPromptSubmit", "Stop"]);
 export const isObject = (value) =>
     value !== null && typeof value === "object" && !Array.isArray(value);
 const envName = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -24,6 +24,7 @@ const stringList = (value) =>
     Array.isArray(value) && value.every((item) => typeof item === "string" && !item.includes("\0"));
 const allowed = (obj, fields) => Object.keys(obj).find((key) => !fields.includes(key));
 const modeNames = new Set(["claude", "codex"]);
+export const toolCondition = /^([\w-]+)(?:\(([^()\r\n\u2028\u2029]+)\))?$/;
 
 function invalidHandler(event, mode, hook) {
     if (!isObject(hook)) {
@@ -94,7 +95,7 @@ function invalidHandler(event, mode, hook) {
             mode === "claude" &&
             toolEvents.has(event) &&
             typeof hook.if === "string" &&
-            /^[\w-]+(?:\([^()\n]+\))?$/.test(hook.if)
+            toolCondition.test(hook.if)
         )
     ) {
         return "if requires a Claude tool matcher such as Bash(git *)";
@@ -153,7 +154,7 @@ export function parseConfig(data, file, scope, report) {
         return result;
     }
     for (const [event, groups] of Object.entries(data.hooks)) {
-        if (!events.includes(event)) {
+        if (!events.has(event)) {
             error(event, "unsupported hook event: no equivalent in this extension's Pi contract");
             continue;
         }
@@ -170,7 +171,7 @@ export function parseConfig(data, file, scope, report) {
                 continue;
             }
             const field = allowed(group, ["matcher", "compatibility", "hooks"]);
-            const mode = group.compatibility ?? "claude";
+            const mode = group.compatibility === undefined ? "claude" : group.compatibility;
             let groupError = field ? `unsupported group field: ${field}` : undefined;
             if (!modeNames.has(mode)) {
                 groupError ??= "invalid compatibility";
@@ -210,6 +211,7 @@ export function parseConfig(data, file, scope, report) {
                     }
                 }
                 entries.push({
+                    event,
                     hook,
                     matcher,
                     mode,
@@ -221,6 +223,17 @@ export function parseConfig(data, file, scope, report) {
         }
     }
     return result;
+}
+
+function eventRecords(config, event, toolError) {
+    const matched = config?.records.get(event) ?? [];
+    if (!toolError) {
+        return matched;
+    }
+    return [
+        ...(config?.records.get("PostToolUseFailure") ?? []),
+        ...matched.filter(({ mode }) => mode === "codex"),
+    ];
 }
 
 export function loadConfig({ globalFile, projectFile, trusted, report }) {
@@ -247,9 +260,9 @@ export function loadConfig({ globalFile, projectFile, trusted, report }) {
     const project = trusted ? load(projectFile, "project") : undefined;
     return {
         projectEnv: global.projectEnv,
-        forEvent: (event) => [
-            ...(global.records.get(event) ?? []),
-            ...(project?.records.get(event) ?? []),
+        forEvent: (event, toolError = false) => [
+            ...eventRecords(global, event, toolError),
+            ...eventRecords(project, event, toolError),
         ],
     };
 }

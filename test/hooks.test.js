@@ -21,7 +21,7 @@ function folder(t) {
     return cwd;
 }
 
-function fixture(t, global, project, initialTrust = true) {
+function fixture(t, global, project, initialTrust = true, approved = true) {
     const cwd = folder(t);
     const agent = join(cwd, "agent");
     mkdirSync(agent);
@@ -51,7 +51,7 @@ function fixture(t, global, project, initialTrust = true) {
             ],
             sendMessage: (message) => messages.push(message),
         },
-        { getAgentDir: () => agent, projectDir: ".pi" },
+        { getAgentDir: () => agent, projectDir: ".pi", approveProjectHooks: () => approved },
     );
     return {
         cwd,
@@ -95,6 +95,27 @@ test("invalid configuration and unsupported records identify their location", ()
     assert.match(messages.join("\n"), /async is unsupported/);
 });
 
+test("the parser rejects null compatibility, NUL arguments, and multiline tool conditions", () => {
+    const diagnostics = [];
+    const { records } = parseConfig(
+        config({
+            PreToolUse: [
+                group([handler("true")], { compatibility: null }),
+                group([handler("true", { args: ["bad\0arg"] })]),
+                group([handler("true", { if: "Bash(line\rbreak)" })]),
+            ],
+        }),
+        "/agent/hooks.json",
+        "global",
+        (diagnostic) => diagnostics.push(diagnostic),
+    );
+    assert.deepEqual(records.get("PreToolUse"), []);
+    assert.equal(diagnostics.length, 3);
+    assert.match(diagnostics[0], /invalid compatibility/);
+    assert.match(diagnostics[1], /NUL bytes/);
+    assert.match(diagnostics[2], /Claude tool matcher/);
+});
+
 test("invalid JSON is reported without opening an untrusted project file", (t) => {
     const cwd = folder(t);
     const globalFile = join(cwd, "global");
@@ -134,6 +155,26 @@ test("disabling the project file leaves global hooks enabled", async (t) => {
     const f = fixture(t, global, { disableAllHooks: true });
     await f.emit("session_start", { reason: "startup" });
     assert.ok(existsSync(join(f.cwd, "global")));
+});
+
+test("Pi trust without explicit hook approval runs only global hooks", async (t) => {
+    const global = config({ SessionStart: [group([handler("touch global")])] });
+    const project = config({ SessionStart: [group([handler("touch project")])] });
+    const f = fixture(t, global, project, true, false);
+    await f.emit("session_start", { reason: "startup" });
+    assert.ok(existsSync(join(f.cwd, "global")));
+    assert.equal(existsSync(join(f.cwd, "project")), false);
+    assert.match(f.notices[0], /require saved Pi trust/);
+});
+
+test("Claude file payloads use Pi's POSIX path normalization and read fallbacks", (t) => {
+    const cwd = folder(t);
+    const file = join(cwd, "example\u2019s file.txt");
+    writeFileSync(file, "example");
+    const read = toolPayload("claude", "read", { path: "@example's\u00a0file.txt" }, cwd);
+    assert.equal(read.input.file_path, file);
+    const write = toolPayload("claude", "write", { path: "@new\u00a0file.txt" }, cwd);
+    assert.equal(write.input.file_path, join(cwd, "new file.txt"));
 });
 
 test("tool aliases, conditional matchers and the two stdin formats", () => {
@@ -245,6 +286,7 @@ test("informational failure reports and the next hook can supply a valid replace
                         handler(
                             `printf '%s' '{"hookSpecificOutput":{"permissionDecision":"allow","updatedInput":{"command":"echo new"}}}'`,
                         ),
+                        handler("cat > rewritten.json"),
                     ],
                     { matcher: "^bash$", compatibility: "codex" },
                 ),
@@ -258,6 +300,8 @@ test("informational failure reports and the next hook can supply a valid replace
         undefined,
     );
     assert.deepEqual(input, { command: "echo new" });
+    const observed = JSON.parse(readFileSync(join(f.cwd, "rewritten.json"), "utf8"));
+    assert.deepEqual(observed.tool_input, input);
     assert.match(f.notices[0], /invalid response/);
 });
 
@@ -310,9 +354,15 @@ test("tool errors reach Claude failure hooks and Codex post hooks", async (t) =>
         config({
             PostToolUse: [
                 group([handler("cat > claude-success.json")]),
-                group([handler("cat > codex.json")], { compatibility: "codex" }),
+                group([handler("cat > codex.json; echo global >> order")], {
+                    compatibility: "codex",
+                }),
             ],
-            PostToolUseFailure: [group([handler("cat > claude-failure.json")])],
+        }),
+        config({
+            PostToolUseFailure: [
+                group([handler("cat > claude-failure.json; echo project >> order")]),
+            ],
         }),
     );
     await f.emit("session_start", { reason: "startup" });
@@ -325,10 +375,13 @@ test("tool errors reach Claude failure hooks and Codex post hooks", async (t) =>
     };
     await f.emit("tool_result", event);
     const read = (file) => JSON.parse(readFileSync(join(f.cwd, file), "utf8"));
+    assert.equal(readFileSync(join(f.cwd, "order"), "utf8"), "global\nproject\n");
     assert.equal(read("claude-failure.json").error, "not found");
     assert.equal(read("claude-failure.json").tool_name, "Read");
+    assert.equal(read("claude-failure.json").hook_event_name, "PostToolUseFailure");
     assert.equal(read("codex.json").tool_response, "not found");
     assert.equal(read("codex.json").tool_name, "read");
+    assert.equal(read("codex.json").hook_event_name, "PostToolUse");
     assert.equal(existsSync(join(f.cwd, "claude-success.json")), false);
 });
 
@@ -580,4 +633,38 @@ test("a later prompt does not inherit context from a prompt that never started",
         (await f.emit("before_agent_start", { messageType: "user" })).message.content,
         "session-context",
     );
+});
+
+test("overlapping prompt preflights keep their context after prompt expansion", async (t) => {
+    const f = fixture(
+        t,
+        config({
+            UserPromptSubmit: [
+                group([
+                    handler(
+                        "case $(cat) in *first*) printf first-context;; *) printf second-context;; esac",
+                    ),
+                ]),
+            ],
+        }),
+    );
+    await f.emit("session_start", { reason: "startup" });
+    const image = { type: "image", data: "sample-image", mimeType: "image/png" };
+    const [first, second] = await Promise.all([
+        f.emit("input", { source: "interactive", text: "first", images: [image] }),
+        f.emit("input", { source: "interactive", text: "second", images: [image] }),
+    ]);
+    assert.deepEqual(first, { action: "transform", text: "first", images: [image] });
+    assert.deepEqual(second, { action: "transform", text: "second", images: [image] });
+    assert.notEqual(first.images, second.images);
+    const start = (images) =>
+        f.emit("before_agent_start", {
+            messageType: "user",
+            prompt: "expanded prompt",
+            images,
+        });
+    assert.equal((await start(first.images)).message.content, "first-context");
+    assert.equal((await start(second.images)).message.content, "second-context");
+    assert.equal(await start(first.images), undefined);
+    assert.equal(await start(second.images), undefined);
 });

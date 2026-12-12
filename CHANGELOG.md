@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixed
+
+- Require explicit approval before loading project hooks, even when Pi trusts the directory by
+  default.
+- Match Pi's POSIX file paths in Claude hook payloads and conditions.
+- Run global hooks before project hooks on tool errors across compatibility modes.
+- Keep prompt hook context with its original request during overlapping submissions.
+- Reject null compatibility and malformed tool conditions consistently with the configuration
+  schema.
+
 ## 0.1.1 — 2026-12-02
 
 ### Fixed

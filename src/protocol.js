@@ -1,7 +1,9 @@
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
-import { isObject } from "./config.js";
+import { isObject, toolCondition } from "./config.js";
 
 // Tool aliases, Claude file fields and exit-code conventions adapted from @cheetahbyte/pi-hooks.
 const aliases = new Map([
@@ -15,13 +17,44 @@ const aliases = new Map([
 ]);
 const fileTools = new Set(["read", "write", "edit"]);
 
+// Match Pi's built-in POSIX file tools, including the read tool's filename fallbacks.
+function filePath(name, path, cwd) {
+    const normalized = path
+        .replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ")
+        .replace(/^@/, "")
+        .replace(/^~(?=\/|$)/, () => homedir());
+    let absolute;
+    try {
+        absolute = resolve(
+            cwd,
+            normalized.startsWith("file://") ? fileURLToPath(normalized) : normalized,
+        );
+    } catch {
+        // Pi rejects malformed file URLs. Without a resolved path, run conditional hooks.
+        return;
+    }
+    if (name !== "read" || existsSync(absolute)) {
+        return absolute;
+    }
+    const screenshot = absolute.replace(/ (AM|PM)\./gi, "\u202f$1.");
+    const apostrophe = absolute.replace(/'/g, "\u2019");
+    return (
+        [
+            screenshot,
+            absolute.normalize("NFD"),
+            apostrophe,
+            screenshot.replace(/'/g, "\u2019").normalize("NFD"),
+        ].find((candidate) => candidate !== absolute && existsSync(candidate)) ?? absolute
+    );
+}
+
 export function toolPayload(mode, name, args, cwd) {
     const alias = aliases.get(name) ?? name;
     const subjects = [...new Set([name, alias])];
     const tool = mode === "claude" || name === "bash" ? alias : name;
     const input = { ...args };
     if (mode === "claude" && fileTools.has(name) && typeof args.path === "string") {
-        input.file_path = resolve(cwd, args.path.replace(/^~(?=\/|$)/, homedir()));
+        input.file_path = filePath(name, args.path, cwd);
         if (name === "edit" && isObject(args.edits?.[0])) {
             input.old_string = args.edits[0].oldText;
             input.new_string = args.edits[0].newText;
@@ -34,7 +67,7 @@ export function matchesIf(rule, subjects, input, cwd) {
     if (!rule) {
         return true;
     }
-    const [, tool, pattern] = /^([^()]+)(?:\((.+)\))?$/.exec(rule);
+    const [, tool, pattern] = toolCondition.exec(rule);
     if (!subjects.includes(tool)) {
         return false;
     }

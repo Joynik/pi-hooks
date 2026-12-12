@@ -116,12 +116,18 @@
                 "command": {
                     "type": "string",
                     "pattern": "\\S",
+                    "not": {
+                        "pattern": "\\u0000"
+                    },
                     "minLength": 1
                 },
                 "args": {
                     "type": "array",
                     "items": {
-                        "type": "string"
+                        "type": "string",
+                        "not": {
+                            "pattern": "\\u0000"
+                        }
                     }
                 },
                 "timeout": {
@@ -135,7 +141,7 @@
                 },
                 "if": {
                     "type": "string",
-                    "pattern": "^[\\w-]+(?:\\([^()\\n]+\\))?$"
+                    "pattern": "^[A-Za-z0-9_-]+(?:\\([^()\\r\\n\\u2028\\u2029]+\\))?$"
                 },
                 "shell": {
                     "const": "bash"

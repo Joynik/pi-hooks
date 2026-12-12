@@ -11,12 +11,13 @@ After publication, install from npm with:
 pi install npm:pi-command-hooks
 ```
 
-For a local checkout, run `pi install /absolute/path/to/pi-hooks`. To test a tarball, install it
-into a staging directory with npm, then register the extracted package directory with Pi:
+For a local checkout, run `pi install /absolute/path/to/pi-hooks`. Run `mise run build` to create an
+npm tarball in `dist/`. To test the tarball, replace the example version below with the version you
+built. Install it into a staging directory, then register the extracted package with Pi.
 
 ```sh
 stage="$(mktemp -d)"
-npm install --prefix "$stage" ./pi-command-hooks-0.1.0.tgz
+npm install --prefix "$stage" ./dist/pi-command-hooks-0.1.1.tgz
 pi install "$stage/node_modules/pi-command-hooks"
 ```
 
@@ -29,9 +30,14 @@ agent directory through `getAgentDir()`. `PI_CODING_AGENT_DIR` changes that dire
 `--agent-dir` takes precedence.
 
 Copy [the project example](examples/project.hooks.json) to `.pi/hooks.json` in the directory where
-you start Pi. The extension reads that file only after Pi trusts the directory. Use Pi's trust
-prompt, `/trust`, or `--approve` for one invocation. Reload Pi after editing the configuration. The
-example's `$schema` path is relative to the example. Update or remove it after copying.
+you start Pi. The extension requires Pi to trust the directory and requires explicit approval for
+project hooks. A saved Pi trust decision also approves project hooks. Use `/trust` to save a
+decision, then restart Pi. For one invocation, use `pi --approve --approve-project-hooks`. Project
+hooks can run commands with your permissions. Review the project hook configuration before approving
+it.
+
+Reload Pi after editing the configuration. Update or remove the examples' relative `$schema` path
+after copying either file.
 
 ```text
 <agent-dir>/hooks.json ──────► global groups ─┐
@@ -90,9 +96,10 @@ unavailable.
 | `PermissionRequest`, `PermissionDenied`, `SubagentStart`, `SubagentStop`, `Notification`, `ConfigChange` | — | Pi exposes no equivalent public hook event for these source events. | Configuration reports the unsupported event. |
 
 Claude stdin uses display aliases and adds `file_path` to `read`, `write` and `edit`. For `edit`,
-`old_string` and `new_string` describe the first replacement. Codex uses `Bash` for `bash` and Pi
-names for other tools. Use `Edit` or `edit` to match Pi edits. A Codex script that expects
-`apply_patch` and its patch text needs an adapter.
+`old_string` and `new_string` describe the first replacement. `file_path` follows Pi's POSIX path
+normalization and filename fallbacks for `read`. Codex uses `Bash` for `bash` and Pi names for other
+tools. Use `Edit` or `edit` to match Pi edits. A Codex script that expects `apply_patch` and its
+patch text needs an adapter.
 
 ### Command output
 

@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
@@ -54,24 +55,24 @@ function toolData(event) {
 }
 
 // Session wiring and context delivery adapted from @cheetahbyte/pi-hooks.
-export function registerHooks(pi, { getAgentDir, projectDir }) {
+export function registerHooks(pi, { getAgentDir, projectDir, approveProjectHooks }) {
     let config;
     let pending = [];
-    let pendingPrompt = [];
+    let pendingPrompt = new WeakMap();
     let continued = false;
     const preContext = new Map();
 
     /**
-     * @param {string} event
+     * @param {string} eventName
      * @param {import("@earendil-works/pi-coding-agent").ExtensionContext} ctx
      * @param {{fields?: Record<string, unknown> | ((mode: string) => Record<string, unknown>),
      * subject?: (mode: string) => string, tool?: ReturnType<typeof toolData>,
-     * signal?: AbortSignal, deadline?: number, codexOnly?: boolean}} [options]
+     * signal?: AbortSignal, deadline?: number, toolError?: boolean}} [options]
      */
     async function fire(
-        event,
+        eventName,
         ctx,
-        { fields = {}, subject, tool, signal, deadline, codexOnly } = {},
+        { fields = {}, subject, tool, signal, deadline, toolError } = {},
     ) {
         const aggregate = {
             contexts: [],
@@ -81,13 +82,11 @@ export function registerHooks(pi, { getAgentDir, projectDir }) {
             continueForContext: false,
         };
         const seen = new Set();
+        const inputs = new Map();
         const projectEnv = config?.projectEnv ?? [];
         const feedback = (value) => safeFeedback(value, projectEnv);
         let inputProtected = false;
-        for (const entry of config?.forEvent(event) ?? []) {
-            if (codexOnly && entry.mode !== "codex") {
-                continue;
-            }
+        for (const entry of config?.forEvent(eventName, toolError) ?? []) {
             if (entry.scope === "project" && !ctx.isProjectTrusted()) {
                 continue;
             }
@@ -95,7 +94,7 @@ export function registerHooks(pi, { getAgentDir, projectDir }) {
                 report(ctx, `${entry.location}: session shutdown budget exhausted`);
                 break;
             }
-            const { hook, mode, scope, location } = entry;
+            const { event, hook, mode, scope, location } = entry;
             const payload = tool && toolPayload(mode, tool.name, tool.input, ctx.cwd);
             const subjects = payload?.subjects ?? (subject ? [subject(mode)] : []);
             if (entry.matcher && !subjects.some((name) => entry.matcher.test(name))) {
@@ -140,31 +139,42 @@ export function registerHooks(pi, { getAgentDir, projectDir }) {
                 fail("invalid protective configuration");
                 break;
             }
-            const data = {
-                session_id: ctx.sessionManager.getSessionId(),
-                transcript_path:
-                    ctx.sessionManager.getSessionFile() ?? (mode === "codex" ? null : ""),
-                cwd: ctx.cwd,
-                hook_event_name: event,
-                ...(ctx.model?.id ? { model: ctx.model.id } : {}),
-                ...(mode === "claude" ||
-                !["PreCompact", "PostCompact", "SessionEnd"].includes(event)
-                    ? { permission_mode: "default" }
-                    : {}),
-                ...(typeof fields === "function" ? fields(mode) : fields),
-                ...(payload
-                    ? { tool_name: payload.tool, tool_input: payload.input, tool_use_id: tool.id }
-                    : {}),
-            };
-            let input;
-            try {
-                input = JSON.stringify(data);
-            } catch {
-                fail("could not encode hook input");
-                if (aggregate.blocked) {
-                    break;
+            const resolvedPath = mode === "claude" ? payload?.input.file_path : undefined;
+            let cached = inputs.get(mode);
+            if (!cached || cached.resolvedPath !== resolvedPath) {
+                try {
+                    cached = {
+                        resolvedPath,
+                        text: JSON.stringify({
+                            session_id: ctx.sessionManager.getSessionId(),
+                            transcript_path:
+                                ctx.sessionManager.getSessionFile() ??
+                                (mode === "codex" ? null : ""),
+                            cwd: ctx.cwd,
+                            hook_event_name: event,
+                            ...(ctx.model?.id ? { model: ctx.model.id } : {}),
+                            ...(mode === "claude" ||
+                            !["PreCompact", "PostCompact", "SessionEnd"].includes(event)
+                                ? { permission_mode: "default" }
+                                : {}),
+                            ...(typeof fields === "function" ? fields(mode) : fields),
+                            ...(payload
+                                ? {
+                                      tool_name: payload.tool,
+                                      tool_input: payload.input,
+                                      tool_use_id: tool.id,
+                                  }
+                                : {}),
+                        }),
+                    };
+                    inputs.set(mode, cached);
+                } catch {
+                    fail("could not encode hook input");
+                    if (aggregate.blocked) {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
             }
 
             const requested = hook.timeout ?? defaultTimeout(event);
@@ -176,7 +186,7 @@ export function registerHooks(pi, { getAgentDir, projectDir }) {
             const result = await runCommand(hook, {
                 cwd: ctx.cwd,
                 env: hookEnvironment(scope, projectEnv, mode, ctx.cwd),
-                input,
+                input: cached.text,
                 timeout,
                 signal,
             });
@@ -253,6 +263,7 @@ export function registerHooks(pi, { getAgentDir, projectDir }) {
                     }
                 } else {
                     tool.input = next;
+                    inputs.clear();
                 }
             }
             if (event === "PreToolUse" && hook.onFailure === "block") {
@@ -275,14 +286,27 @@ export function registerHooks(pi, { getAgentDir, projectDir }) {
     }
 
     pi.on("session_start", async (event, ctx) => {
+        const agentDir = getAgentDir();
+        const projectFile = join(ctx.cwd, projectDir, "hooks.json");
+        let trusted = false;
+        if (ctx.isProjectTrusted() && existsSync(projectFile)) {
+            try {
+                trusted = approveProjectHooks(ctx.cwd, agentDir);
+                if (!trusted) {
+                    report(ctx, "Project hooks require saved Pi trust or --approve-project-hooks");
+                }
+            } catch {
+                report(ctx, "Could not check saved Pi trust. Project hooks are disabled");
+            }
+        }
         config = loadConfig({
-            globalFile: join(getAgentDir(), "hooks.json"),
-            projectFile: join(ctx.cwd, projectDir, "hooks.json"),
-            trusted: ctx.isProjectTrusted(),
+            globalFile: join(agentDir, "hooks.json"),
+            projectFile,
+            trusted,
             report: (diagnostic) => report(ctx, diagnostic),
         });
         pending = [];
-        pendingPrompt = [];
+        pendingPrompt = new WeakMap();
         continued = false;
         preContext.clear();
         if (event.reason !== "reload") {
@@ -304,8 +328,6 @@ export function registerHooks(pi, { getAgentDir, projectDir }) {
     });
 
     pi.on("input", async (event, ctx) => {
-        // Input runs before Pi validates the model and auth. A prompt can fail to start.
-        pendingPrompt = [];
         if (event.source === "extension") {
             return;
         }
@@ -320,22 +342,25 @@ export function registerHooks(pi, { getAgentDir, projectDir }) {
         if (!outcome.contexts.length) {
             return;
         }
-        if (ctx.isIdle()) {
-            pendingPrompt = outcome.contexts;
-        } else {
+        if (event.streamingBehavior && !ctx.isIdle()) {
             pi.sendMessage(message(outcome.contexts.join("\n\n")), {
-                deliverAs: event.streamingBehavior ?? "steer",
+                deliverAs: event.streamingBehavior,
             });
+            return;
         }
+        // Pi carries this array through template expansion to before_agent_start.
+        const images = [...(event.images ?? [])];
+        pendingPrompt.set(images, outcome.contexts);
+        return { action: "transform", text: event.text, images };
     });
 
     pi.on("before_agent_start", (event) => {
         continued = false;
         const contexts = pending.splice(0);
-        if (event.messageType === "user") {
-            contexts.push(...pendingPrompt);
+        if (event.messageType === "user" && event.images) {
+            contexts.push(...(pendingPrompt.get(event.images) ?? []));
+            pendingPrompt.delete(event.images);
         }
-        pendingPrompt = [];
         if (contexts.length) {
             return { message: message(contexts.join("\n\n")) };
         }
@@ -386,24 +411,12 @@ export function registerHooks(pi, { getAgentDir, projectDir }) {
         const prefix = preContext.get(event.toolCallId) ?? [];
         preContext.delete(event.toolCallId);
         const tool = toolData(event);
-        const outcome = event.isError
-            ? await fire("PostToolUseFailure", ctx, { tool, fields, signal: ctx.signal })
-            : await fire("PostToolUse", ctx, { tool, fields, signal: ctx.signal });
-        // Codex routes tool execution errors through PostToolUse as well.
-        if (event.isError) {
-            const codex = await fire("PostToolUse", ctx, {
-                tool,
-                fields,
-                signal: ctx.signal,
-                codexOnly: true,
-            });
-            outcome.contexts.push(...codex.contexts);
-            outcome.blocked ??= codex.blocked;
-            if (codex.stop) {
-                outcome.stop ??= codex.stop;
-            }
-            outcome.replaceResult ||= codex.replaceResult;
-        }
+        const outcome = await fire("PostToolUse", ctx, {
+            tool,
+            fields,
+            signal: ctx.signal,
+            toolError: event.isError,
+        });
         const feedback = [
             ...prefix,
             ...outcome.contexts,
