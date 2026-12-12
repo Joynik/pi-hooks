@@ -1,13 +1,13 @@
 schema = 1
 migrated_box_version = 1
-box_version = 11
+box_version = 14
 
 [selection]
 components = ["javascript", "typescript", "knip", "bun", "rumdl", "bun-tests", "env-example", "agents"]
 excluded = []
 
 [state]
-seeded_mise_keys = [["env", "JAVASCRIPT_BUILD_SCRIPT"], ["env", "PROJECT_JAVASCRIPT_DIRECTORY"], ["env", "_", "file"], ["settings", "task", "quiet"], ["settings", "task", "run_auto_install"], ["vars", "javascript_build_script"], ["vars", "javascript_directory"]]
+seeded_mise_keys = [["env", "JAVASCRIPT_BUILD_SCRIPT"], ["env", "PROJECT_JAVASCRIPT_DIRECTORY"], ["env", "_", "file"], ["settings", "task", "quiet"], ["settings", "task", "run_auto_install"], ["task_config", "shell"], ["vars", "javascript_build_script"], ["vars", "javascript_directory"]]
 
 [state.artifacts.readme]
 path = "README.md"
@@ -198,5 +198,11 @@ key = "build"
 sha256 = "dfd02a1d88b6f0034507553c2738ba6a1825eb9e7fd07ad75098ce7dbf2d8e89"
 once = false
 
+[state.artifacts."defaults.task-shell"]
+path = "mise.toml"
+kind = "defaults"
+key = ""
+sha256 = "82b747009d13fd4229b2efae15b398bec1a11f60e76951e7aeb8fb8a23cf4268"
+once = true
 [source]
 kind = "user-box"

@@ -201,3 +201,6 @@ bun run "${JAVASCRIPT_BUILD_SCRIPT:-build}"
 )
 '''
 # kitflow:end task.build
+
+[task_config]
+shell = "sh -o errexit -c"
