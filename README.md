@@ -17,7 +17,7 @@ built. Install it into a staging directory, then register the extracted package 
 
 ```sh
 stage="$(mktemp -d)"
-npm install --prefix "$stage" ./dist/pi-command-hooks-0.1.1.tgz
+npm install --prefix "$stage" ./dist/pi-command-hooks-0.2.0.tgz
 pi install "$stage/node_modules/pi-command-hooks"
 ```
 

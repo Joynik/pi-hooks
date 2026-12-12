@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-12
+
 ### Fixed
 
 - Require explicit approval before loading project hooks, even when Pi trusts the directory by
