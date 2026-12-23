@@ -1,6 +1,6 @@
 # pi-hooks
 
-Run Codex and Claude Code-style command hooks in [Pi](https://pi.dev/). Requires Pi 1.7.0 or newer
+Run Codex and Claude Code-style command hooks in [Pi](https://pi.dev/). Requires Pi 1.11.0 or newer
 within the 1.x series and macOS or Linux.
 
 ## Install
@@ -97,9 +97,15 @@ unavailable.
 
 Claude stdin uses display aliases and adds `file_path` to `read`, `write` and `edit`. For `edit`,
 `old_string` and `new_string` describe the first replacement. `file_path` follows Pi's POSIX path
-normalization and filename fallbacks for `read`. Codex uses `Bash` for `bash` and Pi names for other
-tools. Use `Edit` or `edit` to match Pi edits. A Codex script that expects `apply_patch` and its
-patch text needs an adapter.
+normalization and filename fallbacks for `read` and `edit`. Codex uses `Bash` for `bash` and Pi
+names for other tools. Use `Edit` or `edit` to match Pi edits. A Codex script that expects
+`apply_patch` and its patch text needs an adapter.
+
+Ordinary prompts use hidden context messages. If Pi starts another run during input processing, it
+can queue a prompt without supplying a queue mode. On delivery, the extension appends context under
+`[pi-hooks]` to the visible user message when its text still matches the original input. Pi supplies
+no submission ID for this case. Template expansion, other input transformations or duplicate prompts
+can prevent a unique match. The extension retains up to 64 pending texts until the run settles.
 
 ### Command output
 

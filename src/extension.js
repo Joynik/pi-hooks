@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { loadConfig } from "./config.js";
 import { hookEnvironment, runCommand } from "./process.js";
-import { interpret, matchesIf, replacement, toolPayload } from "./protocol.js";
+import { interpret, matchesIf, replacement, toolPayload, toolSubjects } from "./protocol.js";
 
 const customType = "pi-hooks";
 const message = (content) => ({ customType, content, display: false });
@@ -59,6 +59,8 @@ export function registerHooks(pi, { getAgentDir, projectDir, approveProjectHooks
     let config;
     let pending = [];
     let pendingPrompt = new WeakMap();
+    const queueCandidates = new Map();
+    let startingUser = false;
     let continued = false;
     const preContext = new Map();
 
@@ -85,6 +87,7 @@ export function registerHooks(pi, { getAgentDir, projectDir, approveProjectHooks
         const inputs = new Map();
         const projectEnv = config?.projectEnv ?? [];
         const feedback = (value) => safeFeedback(value, projectEnv);
+        const names = tool && toolSubjects(tool.name);
         let inputProtected = false;
         for (const entry of config?.forEvent(eventName, toolError) ?? []) {
             if (entry.scope === "project" && !ctx.isProjectTrusted()) {
@@ -95,11 +98,11 @@ export function registerHooks(pi, { getAgentDir, projectDir, approveProjectHooks
                 break;
             }
             const { event, hook, mode, scope, location } = entry;
-            const payload = tool && toolPayload(mode, tool.name, tool.input, ctx.cwd);
-            const subjects = payload?.subjects ?? (subject ? [subject(mode)] : []);
+            const subjects = names ?? (subject ? [subject(mode)] : []);
             if (entry.matcher && !subjects.some((name) => entry.matcher.test(name))) {
                 continue;
             }
+            const payload = tool && toolPayload(mode, tool.name, tool.input, ctx.cwd, names);
             if (
                 !entry.invalid &&
                 hook.if &&
@@ -307,6 +310,8 @@ export function registerHooks(pi, { getAgentDir, projectDir, approveProjectHooks
         });
         pending = [];
         pendingPrompt = new WeakMap();
+        queueCandidates.clear();
+        startingUser = false;
         continued = false;
         preContext.clear();
         if (event.reason !== "reload") {
@@ -328,6 +333,7 @@ export function registerHooks(pi, { getAgentDir, projectDir, approveProjectHooks
     });
 
     pi.on("input", async (event, ctx) => {
+        queueCandidates.delete(event.text);
         if (event.source === "extension") {
             return;
         }
@@ -350,20 +356,58 @@ export function registerHooks(pi, { getAgentDir, projectDir, approveProjectHooks
         }
         // Pi carries this array through template expansion to before_agent_start.
         const images = [...(event.images ?? [])];
-        pendingPrompt.set(images, outcome.contexts);
+        const submission = { text: event.text, contexts: outcome.contexts };
+        pendingPrompt.set(images, submission);
+        // Bound abandoned inputs when another extension consumes prompts without starting a run.
+        if (queueCandidates.size >= 64) {
+            queueCandidates.delete(queueCandidates.keys().next().value);
+        }
+        queueCandidates.set(event.text, submission);
         return { action: "transform", text: event.text, images };
     });
 
     pi.on("before_agent_start", (event) => {
         continued = false;
         const contexts = pending.splice(0);
-        if (event.messageType === "user" && event.images) {
-            contexts.push(...(pendingPrompt.get(event.images) ?? []));
+        startingUser = event.messageType === "user";
+        const submission = pendingPrompt.get(event.images);
+        if (startingUser && submission) {
+            contexts.push(...submission.contexts);
+            if (queueCandidates.get(submission.text) === submission) {
+                queueCandidates.delete(submission.text);
+            }
             pendingPrompt.delete(event.images);
         }
         if (contexts.length) {
             return { message: message(contexts.join("\n\n")) };
         }
+    });
+
+    // Pi may queue an initially idle input after our handler returns. Queuing drops
+    // the image array identity and skips before_agent_start. Match only exact text
+    // at delivery, after template expansion, and never the run's starting message.
+    pi.on("message_start", ({ message: current }) => {
+        if (current.role !== "user") {
+            return;
+        }
+        if (startingUser) {
+            startingUser = false;
+            return;
+        }
+        const first = current.content[0];
+        if (first?.type !== "text") {
+            return;
+        }
+        const submission = queueCandidates.get(first.text);
+        if (submission) {
+            queueCandidates.delete(first.text);
+            first.text = [first.text, "[pi-hooks]", ...submission.contexts].join("\n\n");
+        }
+    });
+
+    pi.on("agent_settled", () => {
+        queueCandidates.clear();
+        startingUser = false;
     });
 
     pi.on("tool_call", async (event, ctx) => {

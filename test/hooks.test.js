@@ -171,10 +171,85 @@ test("Claude file payloads use Pi's POSIX path normalization and read fallbacks"
     const cwd = folder(t);
     const file = join(cwd, "example\u2019s file.txt");
     writeFileSync(file, "example");
-    const read = toolPayload("claude", "read", { path: "@example's\u00a0file.txt" }, cwd);
+    const read = toolPayload("claude", "read", { path: "example's\u00a0file.txt" }, cwd);
     assert.equal(read.input.file_path, file);
     const write = toolPayload("claude", "write", { path: "@new\u00a0file.txt" }, cwd);
-    assert.equal(write.input.file_path, join(cwd, "new file.txt"));
+    assert.equal(write.input.file_path, join(cwd, "@new\u00a0file.txt"));
+});
+
+test("read and edit prefer literal paths and try alternate spellings only for missing entries", (t) => {
+    const cwd = folder(t);
+    const literal = "@file\u3000name";
+    writeFileSync(join(cwd, literal), "literal");
+    writeFileSync(join(cwd, "file name"), "other");
+    writeFileSync(join(cwd, "editor’s note"), "fallback");
+    for (const name of ["read", "edit"]) {
+        const resolve = (path) => toolPayload("claude", name, { path }, cwd).input.file_path;
+        assert.equal(resolve(literal), join(cwd, literal));
+        assert.equal(resolve("editor's note"), join(cwd, "editor’s note"));
+        assert.equal(resolve(`file://${cwd}/editor%27s%20note`), join(cwd, "editor’s note"));
+        assert.equal(resolve("missing\u3000name"), join(cwd, "missing\u3000name"));
+    }
+});
+
+test("a literal @ path triggers the matching protective hook", async (t) => {
+    const f = fixture(
+        t,
+        config({
+            PreToolUse: [group([handler("exit 2", { if: "Read(@note.md)", onFailure: "block" })])],
+        }),
+    );
+    await f.emit("session_start", { reason: "startup" });
+    const result = await f.emit("tool_call", {
+        toolName: "read",
+        toolCallId: "read",
+        input: { path: "@note.md" },
+    });
+    assert.equal(result?.block, true);
+});
+
+test("a prompt that becomes queued during preflight carries its own context", async (t) => {
+    const f = fixture(t, config({ UserPromptSubmit: [group([handler("printf queued-context")])] }));
+    await f.emit("session_start", { reason: "startup" });
+    const pending = f.emit("input", { source: "interactive", text: "queued request" });
+    f.ctx.isIdle = () => false;
+    const result = await pending;
+    const content = [{ type: "text", text: result.text }];
+    await f.emit("message_start", { message: { role: "user", content } });
+    assert.match(content[0].text, /^queued request\n/);
+    assert.match(content[0].text, /queued-context/);
+    assert.deepEqual(f.messages, []);
+    assert.equal(await f.emit("before_agent_start", { messageType: "user" }), undefined);
+});
+
+test("Pi can queue a prompt after input handlers return and skip its before_agent_start", async (t) => {
+    const f = fixture(t, config({ UserPromptSubmit: [group([handler("printf queued-context")])] }));
+    await f.emit("session_start", { reason: "startup" });
+    await f.emit("input", { source: "interactive", text: "held" });
+    await f.emit("before_agent_start", { messageType: "user", prompt: "other" });
+    const deliver = async (text) => {
+        const content = [{ type: "text", text }];
+        await f.emit("message_start", { message: { role: "user", content } });
+        return content.map((part) => part.text).join("\n");
+    };
+    assert.equal(await deliver("other"), "other");
+    assert.match(await deliver("held"), /queued-context/);
+    assert.equal(await deliver("held"), "held");
+});
+
+test("queued context expires when the run settles", async (t) => {
+    const f = fixture(t, config({ UserPromptSubmit: [group([handler("printf stale")])] }));
+    await f.emit("session_start", { reason: "startup" });
+    await f.emit("input", { source: "interactive", text: "again" });
+    await f.emit("agent_settled", {});
+    const content = [{ type: "text", text: "again" }];
+    await f.emit("message_start", { message: { role: "user", content } });
+    assert.deepEqual(content, [{ type: "text", text: "again" }]);
+});
+
+test("protective hooks report truncated JSON decisions", () => {
+    const result = interpret("PreToolUse", "claude", exit(0, '{"decision":"block"'), "block");
+    assert.match(result.error, /valid JSON/);
 });
 
 test("tool aliases, conditional matchers and the two stdin formats", () => {

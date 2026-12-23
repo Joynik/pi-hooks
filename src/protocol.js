@@ -1,6 +1,6 @@
-import { existsSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { isObject, toolCondition } from "./config.js";
@@ -17,40 +17,67 @@ const aliases = new Map([
 ]);
 const fileTools = new Set(["read", "write", "edit"]);
 
-// Match Pi's built-in POSIX file tools, including the read tool's filename fallbacks.
-function filePath(name, path, cwd) {
-    const normalized = path
-        .replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ")
-        .replace(/^@/, "")
-        .replace(/^~(?=\/|$)/, () => homedir());
-    let absolute;
-    try {
-        absolute = resolve(
-            cwd,
-            normalized.startsWith("file://") ? fileURLToPath(normalized) : normalized,
-        );
-    } catch {
-        // Pi rejects malformed file URLs. Without a resolved path, run conditional hooks.
-        return;
-    }
-    if (name !== "read" || existsSync(absolute)) {
-        return absolute;
-    }
-    const screenshot = absolute.replace(/ (AM|PM)\./gi, "\u202f$1.");
-    const apostrophe = absolute.replace(/'/g, "\u2019");
-    return (
-        [
-            screenshot,
-            absolute.normalize("NFD"),
-            apostrophe,
-            screenshot.replace(/'/g, "\u2019").normalize("NFD"),
-        ].find((candidate) => candidate !== absolute && existsSync(candidate)) ?? absolute
-    );
+function spellings(path) {
+    const decomposed = path.normalize("NFD");
+    return [
+        path,
+        path.replace(/ (AM|PM)\./gi, "\u202f$1."),
+        decomposed,
+        path.replace(/'/g, "’"),
+        decomposed.replace(/'/g, "’"),
+    ];
 }
 
-export function toolPayload(mode, name, args, cwd) {
-    const alias = aliases.get(name) ?? name;
-    const subjects = [...new Set([name, alias])];
+// Pi 1.11 varies only the supplied spelling, never the working or home directory.
+function filePath(name, path, cwd) {
+    if (path.startsWith("file://")) {
+        try {
+            path = fileURLToPath(path);
+        } catch {
+            // Run conditional hooks conservatively when Pi cannot decode a URL.
+            return;
+        }
+    }
+    const place = (value) =>
+        value === "~" || value.startsWith("~/")
+            ? join(homedir(), value.slice(2))
+            : resolve(cwd, value);
+    const original = place(path);
+    if (name === "write") {
+        return original;
+    }
+    const plain = path.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ");
+    const candidates = new Set(spellings(path));
+    if (plain !== path) {
+        for (const variant of spellings(plain)) {
+            candidates.add(variant);
+        }
+    }
+    if (candidates.size === 1) {
+        return original;
+    }
+    for (const variant of candidates) {
+        const candidate = variant === path ? original : place(variant);
+        try {
+            // A dangling symlink is an existing entry. Only absence permits fallback.
+            lstatSync(candidate);
+            return candidate;
+        } catch (error) {
+            if (error.code !== "ENOENT") {
+                return candidate;
+            }
+        }
+    }
+    return original;
+}
+
+export function toolSubjects(name) {
+    const alias = aliases.get(name);
+    return alias ? [name, alias] : [name];
+}
+
+export function toolPayload(mode, name, args, cwd, subjects = toolSubjects(name)) {
+    const alias = subjects[1] ?? name;
     const tool = mode === "claude" || name === "bash" ? alias : name;
     const input = { ...args };
     if (mode === "claude" && fileTools.has(name) && typeof args.path === "string") {
@@ -274,7 +301,9 @@ export function interpret(event, mode, result, onFailure) {
     if (!stdout) {
         return {};
     }
-    const objectOutput = stdout.startsWith("{") && (mode === "codex" || stdout.endsWith("}"));
+    const objectOutput =
+        stdout.startsWith("{") &&
+        (mode === "codex" || onFailure === "block" || stdout.endsWith("}"));
     if (!objectOutput && !(mode === "codex" && stdout.startsWith("["))) {
         if (plainText.has(event)) {
             return { context: stdout };
