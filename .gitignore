@@ -29,6 +29,9 @@ graphify-out/
 .beads-credential-key
 *.gate.lock*
 
+#Codegraph
+.codegraph/
+
 # Agents settings
 .agents/
 .codex/
@@ -39,6 +42,10 @@ AGENTS.md
 PROJECT.md
 TOOLS.md
 STANDARDS.md
+SKILLS.md
+TEST.md
+ARCHITECTURE.md
+.deps-check
 
 # JavaScript and TypeScript
 node_modules/
@@ -58,6 +65,3 @@ yarn-error.log*
 # Rules here are preserved during KitFlow updates.
 # Rules in the kitflow block are replaced automatically during updates.
 # </user>
-
-# Beads / Dolt files (added by bd init)
-.beads/proxieddb/
