@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-23
+
 ### Changed
 
 - Require Pi 1.11.0 or newer within the 1.x series.
@@ -9,7 +11,7 @@
 ### Fixed
 
 - Preserve leading `@` and Unicode spaces in file conditions and match Pi's read and edit fallbacks.
-- Keep hook context with prompts that become queued while their hooks run.
+- Restore hook context for prompts queued during input processing when their text still matches.
 - Treat truncated JSON decisions as errors for protective hooks.
 
 ## 0.2.0 — 2026-12-12
