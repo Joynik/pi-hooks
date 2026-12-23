@@ -24,12 +24,12 @@
         "test": "node --test"
     },
     "devDependencies": {
-        "@earendil-works/pi-coding-agent": "^1.10.0",
+        "@earendil-works/pi-coding-agent": "^1.11.0",
         "@types/node": "^26.6.12",
-        "knip": "^6.56.0"
+        "knip": "^6.57.0"
     },
     "peerDependencies": {
-        "@earendil-works/pi-coding-agent": ">=1.10.0 <2"
+        "@earendil-works/pi-coding-agent": ">=1.11.0 <2"
     },
     "peerDependenciesMeta": {
         "@earendil-works/pi-coding-agent": {
