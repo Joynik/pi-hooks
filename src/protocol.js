@@ -106,9 +106,15 @@ export function matchesIf(rule, subjects, input, cwd) {
         if (/[^\w \t\n./:=+,@%&;|-]/.test(input.command)) {
             return true;
         }
-        return input.command
-            .split(/[&|;\n]+/)
-            .some((part) => matchGlob(pattern, part.trim().replace(/^(\w+=\S+\s+)+/, "")));
+        return input.command.split(/[&|;\n]+/).some((part) =>
+            matchGlob(
+                pattern.replace(/[ \t]+/g, " "),
+                part
+                    .trim()
+                    .replace(/[ \t]+/g, " ")
+                    .replace(/^(?:[A-Za-z_]\w*=\S* )+/, ""),
+            ),
+        );
     }
     if (typeof input.file_path === "string") {
         // Test both absolute and project-relative paths with the host's glob semantics.
@@ -130,6 +136,22 @@ function globPath(path, cwd, pattern) {
 function matchGlob(pattern, subject, pathMode = false) {
     if (!pattern.includes("*")) {
         return pattern === subject;
+    }
+    // A single leading or trailing star needs no dynamic programming.
+    const star = pattern.indexOf("*");
+    if (star === pattern.lastIndexOf("*")) {
+        const prefix = pattern.slice(0, star);
+        const suffix = pattern.slice(star + 1);
+        if (
+            subject.length < prefix.length + suffix.length ||
+            !subject.startsWith(prefix) ||
+            !subject.endsWith(suffix)
+        ) {
+            return false;
+        }
+        return (
+            !pathMode || !subject.slice(prefix.length, subject.length - suffix.length).includes("/")
+        );
     }
     const tokens = pathMode ? /\*\*\/|\*\*|\*|[^*]/g : /\*+|[^*]/g;
     // Each row tracks which subject prefixes the parsed tokens can match.
@@ -189,7 +211,10 @@ export function replacement(name, mode, updated) {
             if (
                 text(input.command) &&
                 hasOnly(input, ["command", "timeout"]) &&
-                (input.timeout === undefined || positive(input.timeout))
+                (input.timeout === undefined ||
+                    (Number.isFinite(input.timeout) &&
+                        input.timeout > 0 &&
+                        input.timeout * 1000 <= 2147483647))
             ) {
                 return input;
             }

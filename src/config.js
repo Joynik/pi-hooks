@@ -26,6 +26,9 @@ const allowed = (obj, fields) => Object.keys(obj).find((key) => !fields.includes
 const modeNames = new Set(["claude", "codex"]);
 export const toolCondition = /^([\w-]+)(?:\(([^()\r\n\u2028\u2029]+)\))?$/;
 
+const defaultTimeout = (event) =>
+    event === "SessionEnd" ? 1.5 : event === "UserPromptSubmit" ? 30 : 60;
+
 function invalidHandler(event, mode, hook) {
     if (!isObject(hook)) {
         return "expected a command handler object";
@@ -34,6 +37,9 @@ function invalidHandler(event, mode, hook) {
         return "only type: command is supported";
     }
     const unknown = allowed(hook, [
+        "id",
+        "description",
+        "enabled",
         "type",
         "command",
         "args",
@@ -48,8 +54,20 @@ function invalidHandler(event, mode, hook) {
         "commandWindows",
         "additionalContextLimit",
     ]);
-    if (unknown) {
-        return `unsupported handler field: ${unknown}`;
+    if (unknown !== undefined) {
+        return `unsupported handler field: ${unknown || '""'}`;
+    }
+    if (
+        hook.id !== undefined &&
+        (typeof hook.id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(hook.id))
+    ) {
+        return "id must contain 1 to 64 letters, digits, underscores or hyphens";
+    }
+    if (hook.description !== undefined && typeof hook.description !== "string") {
+        return "description must be a string";
+    }
+    if (hook.enabled !== undefined && typeof hook.enabled !== "boolean") {
+        return "enabled must be boolean";
     }
     if (!nonempty(hook.command)) {
         return "command must be a nonempty string without NUL bytes";
@@ -118,8 +136,8 @@ export function parseConfig(data, file, scope, report) {
         "projectEnv",
         "hooks",
     ]);
-    if (unknown) {
-        error("", `unsupported configuration field: ${unknown}`);
+    if (unknown !== undefined) {
+        error("", `unsupported configuration field: ${unknown || '""'}`);
     }
     if (data.version !== undefined && data.version !== 1) {
         error("", "unsupported configuration version (expected 1)");
@@ -172,7 +190,8 @@ export function parseConfig(data, file, scope, report) {
             }
             const field = allowed(group, ["matcher", "compatibility", "hooks"]);
             const mode = group.compatibility === undefined ? "claude" : group.compatibility;
-            let groupError = field ? `unsupported group field: ${field}` : undefined;
+            let groupError =
+                field !== undefined ? `unsupported group field: ${field || '""'}` : undefined;
             if (!modeNames.has(mode)) {
                 groupError ??= "invalid compatibility";
             }
@@ -210,7 +229,27 @@ export function parseConfig(data, file, scope, report) {
                         continue;
                     }
                 }
+                const timeout = hook.timeout ?? defaultTimeout(event);
+                const identity = invalid
+                    ? key
+                    : JSON.stringify([
+                          scope,
+                          mode,
+                          hook.command,
+                          hook.args,
+                          hook.shell ?? null,
+                          timeout,
+                          hook.onFailure ?? "continue",
+                          hook.if,
+                          hook.additionalContextLimit,
+                      ]);
                 entries.push({
+                    id: !invalid && hook.id ? hook.id : key,
+                    position: key,
+                    enabled: invalid || hook.enabled !== false,
+                    identity,
+                    timeout,
+                    conditionTool: !invalid && hook.if ? toolCondition.exec(hook.if)[1] : undefined,
                     event,
                     hook,
                     matcher,
@@ -236,7 +275,7 @@ function eventRecords(config, event, toolError) {
     ];
 }
 
-export function loadConfig({ globalFile, projectFile, trusted, report }) {
+export function loadConfig({ globalFile, projectFile, trusted, report, inspectDisabled = false }) {
     function load(file, scope) {
         let source;
         try {
@@ -254,15 +293,29 @@ export function loadConfig({ globalFile, projectFile, trusted, report }) {
             report(`${file}: invalid JSON`);
             return { records: new Map(), projectEnv: [] };
         }
-        return parseConfig(data, file, scope, report);
+        if (inspectDisabled && data?.disableAllHooks === true && data.hooks !== undefined) {
+            data.disableAllHooks = false;
+        }
+        return { ...parseConfig(data, file, scope, report), loaded: true };
     }
     const global = load(globalFile, "global");
     const project = trusted ? load(projectFile, "project") : undefined;
+    const records = new Map();
+    for (const event of events) {
+        records.set(event, [
+            ...eventRecords(global, event, false),
+            ...eventRecords(project, event, false),
+        ]);
+    }
+    const errors = [
+        ...eventRecords(global, "PostToolUse", true),
+        ...eventRecords(project, "PostToolUse", true),
+    ];
     return {
+        projectLoaded: project?.loaded === true,
         projectEnv: global.projectEnv,
-        forEvent: (event, toolError = false) => [
-            ...eventRecords(global, event, toolError),
-            ...eventRecords(project, event, toolError),
-        ],
+        entries: [...records.values()].flat(),
+        forEvent: (event, toolError = false) =>
+            toolError && event === "PostToolUse" ? errors : (records.get(event) ?? []),
     };
 }

@@ -49,6 +49,38 @@ group from its source agent into this map. The extension reads only Pi's two fil
   shell syntax runs the hook whenever its tool matches. Use the command itself for decisions that
   require parsing shell input precisely.
 
+## Inspect and manage hooks
+
+Use `/hooks` to list loaded handlers, their scope, conditions, state and latest run. Each command
+handler can include these optional fields.
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Name for session commands. Use 1–64 ASCII letters, digits, underscores or hyphens. |
+| `description` | Short label for the status list. |
+| `enabled` | Set to `false` to load the handler without running it. Defaults to `true`. |
+
+Use `/hooks disable check` or `/hooks enable check` to override the state of a handler with
+`"id": "check"`. If the name is missing or ambiguous, use its position, for example
+`project:PreToolUse[0].hooks[0]`. Reloading or starting a session resets overrides and tracing.
+Malformed protective handlers keep blocking until you correct their configuration.
+
+For editors that reject the new fields, including older Patchbay validators, omit them and use
+positions. Toggling a handler never edits the configuration.
+
+- `/hooks doctor` rereads the files, including paused groups. It checks configuration errors,
+  duplicate handlers, ambiguous names and conflicting failure policies for the same command. For
+  explicit `args`, it checks executable paths or searches `PATH`. It does not parse shell scripts,
+  start commands or activate changes. Project approval still applies.
+- `/hooks trace on` shows matches, skips, durations and decisions. It omits command lines, input,
+  output and environment values. Use `/hooks trace off` to stop tracing.
+- `/hooks changes` shows additions, removals and changed fields by position since the previous load.
+  A startup notification also reports changes. Reordering groups can change positions. The extension
+  stores field fingerprints under `<agent-dir>/hooks-state/`. It stores no command text or arguments
+  there. The first load establishes a baseline. Comparison is informational. Approved hooks still
+  run. Changing a referenced script without editing the configuration does not trigger a
+  notification.
+
 ## Environment
 
 Global commands inherit Pi's environment. Project commands receive `PATH`, `HOME`, `USER`,
@@ -84,11 +116,19 @@ normalization and filename fallbacks for `read` and `edit`. Codex uses `Bash` fo
 names for other tools. Use `Edit` or `edit` to match Pi edits. A Codex script that expects
 `apply_patch` and its patch text needs an adapter.
 
-Ordinary prompts use hidden context messages. If Pi starts another run during input processing, it
-can queue a prompt without supplying a queue mode. On delivery, the extension appends context under
-`[pi-hooks]` to the visible user message when its text still matches the original input. Pi supplies
-no submission ID for this case. Template expansion, other input transformations or duplicate prompts
-can prevent a unique match. The extension retains up to 64 pending texts until the run settles.
+Ordinary prompts use hidden context messages. For `steer` and `followUp` during a run, the extension
+appends context under `[pi-hooks]` to the visible user message before template expansion. This
+delivers the prompt and its context in a single model request. Templates that discard arguments may
+also discard the appended context.
+
+Pi can also queue a prompt that started processing while idle. In that case the extension matches
+the delivered text against up to 64 pending fingerprints and appends context at delivery. Template
+expansion, other transformations or duplicate prompts can prevent a unique match. Pending
+fingerprints expire when the run settles.
+
+Press Escape or Ctrl+C to interrupt a running `Stop` hook in the terminal. When Pi supplies neither
+a cancellation signal nor a terminal listener, all `Stop` commands share a three-second budget. In
+this case an external abort can still wait for the budget to expire.
 
 ## Command output
 
@@ -105,10 +145,13 @@ command failure. Use exit 0 when returning a JSON decision.
 
 Return `hookSpecificOutput.updatedInput` to replace arguments for Pi's built-in `bash`, `read`,
 `write` or `edit`. Codex also requires `permissionDecision: "allow"` in the same response. Invalid
-replacements keep the previously accepted arguments. Claude `ask` requires the Pi UI; without it,
-the call is denied. `allow` cannot bypass Pi or another hook. Each output stream has a 64 KiB
-ceiling. Timeouts and cancellation kill the command's process group. A descendant that creates a new
-process group can escape that cleanup.
+replacements keep the previously accepted arguments. Claude `ask` displays the validated arguments
+including accepted replacements. Confirmation locks them against later changes in the same hook
+dispatch. Cancellation or a missing UI denies the call. A Bash tool replacement accepts positive
+fractional timeouts up to 2147483.647 seconds. This is separate from the hook command timeout.
+`allow` cannot bypass Pi or another hook. Each output stream has a 64 KiB ceiling. Timeouts and
+cancellation kill the command's process group. A descendant that creates a new process group can
+escape that cleanup.
 
 The extension rejects `http`, `mcp_tool`, `prompt` and `agent` because this package executes local
 commands only. The extension also rejects asynchronous execution, reawakening and PowerShell.
@@ -131,7 +174,7 @@ built. Install it into a staging directory, then register the extracted package 
 
 ```sh
 stage="$(mktemp -d)"
-npm install --prefix "$stage" ./dist/pi-command-hooks-0.3.0.tgz
+npm install --prefix "$stage" ./dist/pi-command-hooks-0.4.0.tgz
 pi install "$stage/node_modules/pi-command-hooks"
 ```
 

@@ -10,7 +10,7 @@
         "knip": "^6.57.0",
       },
       "peerDependencies": {
-        "@earendil-works/pi-coding-agent": ">=1.10.0 <2",
+        "@earendil-works/pi-coding-agent": ">=1.11.0 <2",
       },
       "optionalPeers": [
         "@earendil-works/pi-coding-agent",

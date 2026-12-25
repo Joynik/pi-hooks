@@ -19,7 +19,7 @@ export function hookEnvironment(scope, allow, mode, cwd, parent = process.env) {
     return env;
 }
 
-function expand(value, env) {
+export function expand(value, env) {
     return value.replace(
         /\$\{(PI_PROJECT_DIR|CLAUDE_PROJECT_DIR)\}/g,
         (text, name) => env[name] ?? text,

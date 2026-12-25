@@ -743,3 +743,304 @@ test("overlapping prompt preflights keep their context after prompt expansion", 
     assert.equal(await start(first.images), undefined);
     assert.equal(await start(second.images), undefined);
 });
+
+const respond = (fields, extra = {}) =>
+    handler("printf", { args: ["%s", JSON.stringify({ hookSpecificOutput: fields })], ...extra });
+const bashCall = (input) => ({ toolName: "bash", toolCallId: "demo", input });
+
+test("ask previews the validated replacement and freezes it against subsequent rewrites", async (t) => {
+    const f = fixture(
+        t,
+        config({
+            PreToolUse: [
+                group([
+                    respond({
+                        permissionDecision: "ask",
+                        updatedInput: { command: "echo approved" },
+                    }),
+                    respond({ updatedInput: { command: "echo unexpected" } }),
+                ]),
+            ],
+        }),
+    );
+    let preview;
+    f.ctx.ui.confirm = async (_title = "", message = "") => {
+        preview = message;
+        return true;
+    };
+    await f.emit("session_start", { reason: "startup" });
+    const input = { command: "echo original" };
+    assert.equal(await f.emit("tool_call", bashCall(input)), undefined);
+    assert.match(preview, /echo approved/);
+    assert.equal(input.command, "echo approved");
+});
+
+test("cancelling a confirmation denies the call and preserves original arguments", async (t) => {
+    const f = fixture(
+        t,
+        config({
+            PreToolUse: [
+                group([
+                    respond({ permissionDecision: "ask", updatedInput: { command: "echo new" } }),
+                ]),
+            ],
+        }),
+    );
+    const controller = new AbortController();
+    Object.assign(f.ctx, { signal: controller.signal });
+    let signal;
+    f.ctx.ui.confirm = async (_title = "", _body = "", options = undefined) => {
+        signal = options?.signal;
+        controller.abort();
+        return true;
+    };
+    await f.emit("session_start", { reason: "startup" });
+    const input = { command: "echo original" };
+    const result = await f.emit("tool_call", bashCall(input));
+    assert.equal(signal, controller.signal);
+    assert.equal(result?.block, true);
+    assert.equal(input.command, "echo original");
+});
+
+test("sensitive environment values survive trimming only as a single mask", async (t) => {
+    const keys = ["HOOK_REVIEW_SAMPLE_A", "HOOK_REVIEW_SAMPLE_B"];
+    const original = keys.map((key) => process.env[key]);
+    t.after(() =>
+        keys.forEach((key, i) => {
+            if (original[i] === undefined) {
+                delete process.env[key];
+            } else {
+                process.env[key] = original[i];
+            }
+        }),
+    );
+    for (const key of keys) {
+        process.env[key] = "  fixture-value\n";
+    }
+    const f = fixture(
+        t,
+        config(
+            { SessionStart: [group([handler('printf "%s" "$HOOK_REVIEW_SAMPLE_A"')])] },
+            { projectEnv: keys },
+        ),
+    );
+    await f.emit("session_start", { reason: "startup" });
+    assert.equal((await f.emit("before_agent_start", {})).message.content, "[redacted]");
+});
+
+test("Bash conditions handle empty assignments, tabs and repeated spaces", () => {
+    for (const command of ["A= git status", "git\tstatus", "A=x B=  git  status"]) {
+        assert.ok(matchesIf("Bash(git status)", ["Bash"], { command }, "/project"), command);
+    }
+});
+
+test("conditional locks distinguish a different tool from a different argument", async (t) => {
+    for (const [rule, expected] of [
+        ["Read(src/**)", "echo changed"],
+        ["Bash(git *)", "echo original"],
+    ]) {
+        const f = fixture(
+            t,
+            config({
+                PreToolUse: [
+                    group([
+                        handler("true", { if: rule, onFailure: "block" }),
+                        respond({ updatedInput: { command: "echo changed" } }),
+                    ]),
+                ],
+            }),
+        );
+        // eslint-disable-next-line no-await-in-loop -- Load the policy before dispatch.
+        await f.emit("session_start", { reason: "startup" });
+        const input = { command: "echo original" };
+        // eslint-disable-next-line no-await-in-loop -- Check each separate dispatch.
+        await f.emit("tool_call", bashCall(input));
+        assert.equal(input.command, expected);
+    }
+});
+
+test("Bash replacement accepts Pi's fractional timeout and rejects timer overflow", () => {
+    for (const timeout of [0.5, 2147483.647]) {
+        const input = { command: "true", timeout };
+        assert.deepEqual(replacement("bash", "claude", input), input);
+    }
+    for (const timeout of [0, -1, Infinity, 2147483.648]) {
+        assert.equal(replacement("bash", "codex", { command: "true", timeout }), undefined);
+    }
+});
+
+test("unknown empty keys produce diagnostics at each configuration level", () => {
+    const errors = [];
+    const parsed = parseConfig(
+        config(
+            {
+                PreToolUse: [
+                    group([handler("true", { onFailure: "block" })], { "": 1 }),
+                    group([handler("true", { "": 1, other: 2 })]),
+                ],
+            },
+            { "": 1 },
+        ),
+        "hooks.json",
+        "global",
+        (msg) => errors.push(msg),
+    );
+    assert.equal(errors.length, 3);
+    assert.deepEqual(
+        parsed.records.get("PreToolUse").map((e) => e.invalid),
+        [true],
+    );
+});
+
+test("a sanitized empty Stop context cannot start another request", async (t) => {
+    const f = fixture(t, config({ Stop: [group([respond({ additionalContext: "\u001b" })])] }));
+    await f.emit("session_start", { reason: "startup" });
+    assert.equal(
+        await f.emit("agent_before_settle", {
+            outcome: "completed",
+            entries: [],
+            context: { contextMessages: [] },
+        }),
+        undefined,
+    );
+});
+
+test("Escape during Stop cancels the dispatch and releases the terminal listener", async (t) => {
+    const f = fixture(t, config({ Stop: [group([handler("printf run > launched; exit 2")])] }));
+    let released = 0;
+    Object.assign(f.ctx, { mode: "tui" });
+    Object.assign(f.ctx.ui, {
+        onTerminalInput(listener) {
+            queueMicrotask(() => listener("\x1b"));
+            return () => released++;
+        },
+    });
+    await f.emit("session_start", { reason: "startup" });
+    assert.equal(
+        await f.emit("agent_before_settle", {
+            outcome: "completed",
+            entries: [],
+            context: { contextMessages: [] },
+        }),
+        undefined,
+    );
+    assert.equal(released, 1);
+});
+
+for (const streamingBehavior of ["steer", "followUp"]) {
+    test(`queued ${streamingBehavior} delivers hook context in the same request`, async (t) => {
+        const f = fixture(t, config({ UserPromptSubmit: [group([handler("printf context")])] }));
+        f.ctx.isIdle = () => false;
+        await f.emit("session_start", { reason: "startup" });
+        const result = await f.emit("input", {
+            text: "queued",
+            source: "interactive",
+            streamingBehavior,
+        });
+        assert.deepEqual(f.messages, []);
+        assert.equal(result.text, "queued\n\n[pi-hooks]\n\ncontext");
+    });
+}
+
+test("approval masks JSON-escaped environment values and preserves the end of long inputs", async (t) => {
+    const name = "PI_HOOK_PREVIEW_TOKEN";
+    const previous = process.env[name];
+    process.env[name] = 'example"secret';
+    t.after(() => {
+        if (previous === undefined) {
+            delete process.env[name];
+        } else {
+            process.env[name] = previous;
+        }
+    });
+    const f = fixture(t, config({ PreToolUse: [group([respond({ permissionDecision: "ask" })])] }));
+    let preview = "";
+    f.ctx.ui.confirm = async (_title = "", body = "") => {
+        preview = body;
+        return true;
+    };
+    await f.emit("session_start", { reason: "startup" });
+    const input = { command: 'echo example"secret ' + "a".repeat(10500) + " suffix" };
+    assert.equal(await f.emit("tool_call", bashCall(input)), undefined);
+    assert.doesNotMatch(preview, /secret/);
+    assert.match(preview, /\[redacted\]/);
+    assert.match(preview, /suffix/);
+});
+
+test("ask without a UI cannot apply a rewrite", async (t) => {
+    const f = fixture(
+        t,
+        config({
+            PreToolUse: [
+                group([
+                    respond({
+                        permissionDecision: "ask",
+                        updatedInput: { command: "echo replacement" },
+                    }),
+                ]),
+            ],
+        }),
+    );
+    f.ctx.hasUI = false;
+    await f.emit("session_start", { reason: "startup" });
+    const input = { command: "echo original" };
+    const result = await f.emit("tool_call", bashCall(input));
+    assert.equal(result.block, true);
+    assert.deepEqual(input, { command: "echo original" });
+});
+
+test("Codex replacements drop old structured output and consume pre-tool feedback once", async (t) => {
+    const f = fixture(
+        t,
+        config({
+            PreToolUse: [group([respond({ additionalContext: "before" })])],
+            PostToolUse: [group([handler("printf after >&2; exit 2")], { compatibility: "codex" })],
+        }),
+    );
+    await f.emit("session_start", { reason: "startup" });
+    const call = bashCall({ command: "echo test" });
+    await f.emit("tool_call", call);
+    const result = {
+        ...call,
+        isError: false,
+        content: [{ type: "text", text: "original" }],
+        structuredContent: { output: "original" },
+    };
+    assert.deepEqual(await f.emit("tool_result", result), {
+        content: [{ type: "text", text: "before\n\nafter" }],
+    });
+    await f.emit("tool_call", call);
+    await f.emit("tool_execution_end", call);
+    assert.deepEqual(await f.emit("tool_result", result), {
+        content: [{ type: "text", text: "after" }],
+    });
+});
+
+test("shutdown skips reload and maps Claude and Codex end reasons independently", async (t) => {
+    const f = fixture(
+        t,
+        config({
+            SessionEnd: [
+                group([handler("cat > claude-end")], { matcher: "^clear$" }),
+                group([handler("cat > codex-end")], { compatibility: "codex", matcher: "^other$" }),
+            ],
+        }),
+    );
+    await f.emit("session_start", { reason: "startup" });
+    await f.emit("session_shutdown", { reason: "reload" });
+    assert.equal(existsSync(join(f.cwd, "codex-end")), false);
+    await f.emit("session_shutdown", { reason: "new" });
+    const read = (file) => JSON.parse(readFileSync(join(f.cwd, file), "utf8"));
+    assert.equal(read("claude-end").reason, "clear");
+    assert.equal(read("codex-end").reason, "other");
+});
+
+test("single-star matching respects filename boundaries and non-overlapping suffixes", () => {
+    const cwd = "/p";
+    const matches = (pattern, path) =>
+        matchesIf(`Read(${pattern})`, ["Read"], { file_path: join(cwd, path) }, cwd);
+    assert.ok(matches("src/*.txt", "src/file.txt"));
+    assert.equal(matches("src/*.txt", "src/sub/file.txt"), false);
+    assert.ok(matches("foo*bar", "foobar"));
+    assert.equal(matches("aba*aba", "ababa"), false);
+});

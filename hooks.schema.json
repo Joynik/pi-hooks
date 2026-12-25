@@ -113,6 +113,18 @@
                 "type": {
                     "const": "command"
                 },
+                "id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,64}$",
+                    "description": "Optional name for /hooks enable and disable."
+                },
+                "description": {
+                    "type": "string"
+                },
+                "enabled": {
+                    "type": "boolean",
+                    "default": true
+                },
                 "command": {
                     "type": "string",
                     "pattern": "\\S",

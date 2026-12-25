@@ -91,6 +91,20 @@ For your own script, set `command` to its executable path and `args` to its argu
 standard input. For `PreToolUse`, exit with code `0` and empty output to continue, or write a reason
 to standard error and exit with code `2` to block the call.
 
+## Manage hooks in Pi
+
+Run `/hooks` to see loaded hooks, project trust, and the last result and duration of each command.
+
+| Command | What it does |
+| --- | --- |
+| `/hooks doctor` | Check the files and executable paths without running hooks. |
+| `/hooks trace on` or `/hooks trace off` | Show which hooks ran, which were skipped and why. |
+| `/hooks disable check` or `/hooks enable check` | Toggle the hook named `check` until reload or session end. |
+| `/hooks changes` | List project hooks that changed at the last load. |
+
+Use a handler's optional `id` or copy its position from `/hooks`, for example
+`/hooks disable global:PreToolUse[0].hooks[0]`. The commands leave both configuration files intact.
+
 ## Troubleshooting
 
 - **No startup notification?** Start a fresh session. `/reload` reads the files again and skips

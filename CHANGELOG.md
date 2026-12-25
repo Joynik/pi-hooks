@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## 0.4.0 — 2026-12-25
+
+### Added
+
+- Inspect hooks with `/hooks`, diagnose configuration with `/hooks doctor` and trace decisions.
+- Name, describe and pause individual hooks. Toggle them temporarily from Pi.
+- See which project hooks and fields changed when you start or reload Pi.
+
+### Fixed
+
+- Deliver queued prompt context with its prompt and retain less memory for abandoned inputs.
+- Skip extra session history processing when no Stop hooks are active.
+- Cancel confirmation dialogs and interrupt Stop hooks in the terminal. Bound Stop execution when Pi
+  provides no cancellation mechanism. Ignore empty context after filtering.
+- Match Bash commands with empty assignments or variable spacing. Accept Pi's fractional Bash
+  timeouts and reject out-of-range replacements.
+- Reject empty unknown configuration fields. Avoid locking unrelated tools on a condition mismatch.
+
+### Security
+
+- Show validated tool arguments for confirmation and prevent subsequent hook rewrites.
+- Mask sensitive environment values with surrounding whitespace or JSON escapes.
+
 ## 0.3.0 — 2026-12-23
 
 ### Changed
